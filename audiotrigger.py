@@ -134,7 +134,7 @@ def main(argv=None):
     # 命中后补点（收杆 -> 再抛竿），独立线程定时，不依赖音频流
     recast_cfg = act_cfg.get("recast") or {}
     recast_on = bool(recast_cfg.get("enabled", False)) and clicker is not None
-    recast_delay = max(0.0, float(recast_cfg.get("delay_ms", 1000)) / 1000.0)
+    recast_delay = max(0.0, float(recast_cfg.get("delay_ms", 2000)) / 1000.0)
     recast_count = max(1, int(recast_cfg.get("count", 1)))
     if args.recast_delay is not None:          # 命令行优先，方便不改 json 直接调
         recast_delay = max(0.0, float(args.recast_delay) / 1000.0)

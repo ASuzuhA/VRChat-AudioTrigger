@@ -20,7 +20,7 @@
     "focus_window": "",
     "recast": {
       "enabled": true,
-      "delay_ms": 1200,
+      "delay_ms": 2000,
       "count": 1
     }
   },
