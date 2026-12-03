@@ -356,7 +356,7 @@ python audiotrigger.py                    # 正式运行
 - **[NumPy](https://numpy.org/)** — 频谱计算和模板匹配全靠它
 - **[PyInstaller](https://pyinstaller.org/)** — 免安装 exe 的打包
 - **[Librosa](https://librosa.org/)** — 梅尔滤波器组的实现参考了它的思路（虽然这里是手写的）
-- **[ぽこぽこファーム ｜ PokoPoko Farm](https://vrchat.com/home/world/wrld_ebe64485-d8f5-48fd-a21e-6f1df3c064bf/info)** — 这个钓鱼玩法的舞台，感谢世界作者做出这么治愈的地方
+- **[ぽこぽこファーム ｜ PokoPoko Farm](https://vrchat.com/home/world/wrld_ebe64485-d8f5-48fd-a21e-6f1df3c064bf/info)** — VRC世界：PokoPoko Farm
 
 ---
 
