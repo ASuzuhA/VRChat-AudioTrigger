@@ -254,7 +254,14 @@ class ProcessLoopbackSource:
 
     # ---------------- 线程内部 ----------------
     def _run(self):
-        ole32.CoInitializeEx(None, 2)  # COINIT_MULTITHREADED
+        # COINIT_MULTITHREADED = 0x0（注意：0x2 是 APARTMENTTHREADED，即 STA）
+        # ActivateAudioInterfaceAsync 必须在 MTA 线程调用，否则返回 E_ILLEGAL_METHOD_CALL
+        try:
+            ole32.CoInitializeEx.argtypes = (c_void_p, wintypes.DWORD)
+            ole32.CoInitializeEx.restype = HRESULT
+            ole32.CoInitializeEx(None, 0)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._setup()
             self._ready.set()
