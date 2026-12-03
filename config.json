@@ -1,5 +1,7 @@
 {
   "capture": {
+    "mode": "process",
+    "process": "VRChat.exe",
     "device": "auto",
     "block_ms": 20
   },

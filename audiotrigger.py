@@ -65,6 +65,58 @@ def build_matchers(src, tpl_cfgs, threshold, gate_db, refractory, min_streak):
     return fe, matchers
 
 
+def open_process_source(proc, block_ms):
+    import processloop
+    pid = processloop.find_pid(proc)
+    if pid is None:
+        raise RuntimeError(f"没找到进程 {proc}")
+    return processloop.ProcessLoopbackSource(pid, block_ms).open()
+
+
+def open_source(cap_cfg, args):
+    """打开采集源：优先进程级（只听目标进程），失败自动回退设备级。"""
+    mode = (args.mode or cap_cfg.get("mode") or "process").lower()
+    proc = args.process or cap_cfg.get("process") or "VRChat.exe"
+    device = args.device if args.device is not None else cap_cfg.get("device", "auto")
+    block_ms = int(cap_cfg.get("block_ms", 20))
+
+    if mode == "process":
+        try:
+            pid = None
+            import processloop
+            pid = processloop.find_pid(proc)
+            if pid is None:
+                print(f"[进程] 没找到 {proc}，先按设备级采集，等它启动后再自动切过去")
+            else:
+                src = processloop.ProcessLoopbackSource(pid, block_ms).open()
+                print(f"[采集] 进程级 · {proc} (PID {pid})")
+                print("[采集] 只监听这个进程，别的程序放歌/放视频都不会干扰")
+                return src, "process", proc
+        except Exception as e:  # noqa: BLE001
+            print(f"[进程] 进程级采集不可用：{e}")
+            print("[进程] 已回退到设备级（会听到整台电脑的声音）")
+
+    src = LoopbackSource(device=device, block_ms=block_ms).open()
+    print(f"[采集] 设备级 · {src.name} | {src.rate} Hz | {src.channels} ch | 块 {block_ms} ms")
+    return src, "device", proc
+
+
+def try_upgrade_to_process(kind, proc):
+    """设备级模式下，目标进程出现后自动切到进程级"""
+    if kind == "process":
+        return None, kind
+    try:
+        import processloop
+        pid = processloop.find_pid(proc)
+        if pid is None:
+            return None, kind
+        src = processloop.ProcessLoopbackSource(pid, 20).open()
+        print(f"\n[切换] 检测到 {proc} (PID {pid})，已切到进程级采集", flush=True)
+        return src, "process"
+    except Exception:  # noqa: BLE001
+        return None, kind
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="固定音频 -> 自动点击")
     ap.add_argument("--config", default=os.path.join(HERE, "config.json"))
@@ -81,6 +133,10 @@ def main(argv=None):
                     help="收杆后多少毫秒补点抛竿（覆盖 config.json）")
     ap.add_argument("--recast-count", type=int, default=None,
                     help="补点抛竿几次（覆盖 config.json）")
+    ap.add_argument("--mode", choices=["process", "device"], default=None,
+                    help="采集模式：process=只监听目标进程（默认），device=整个设备")
+    ap.add_argument("--process", default=None,
+                    help="要监听的进程名，默认 VRChat.exe")
     args = ap.parse_args(argv)
 
     if args.doctor:
@@ -115,8 +171,8 @@ def main(argv=None):
     min_streak = int(det_cfg.get("min_streak", 2))
     cooldown_hit = float(det_cfg.get("after_hit_ms", 0)) / 1000.0
 
-    src = LoopbackSource(device=device, block_ms=block_ms).open()
-    print(f"[采集] {src.name} | {src.rate} Hz | {src.channels} ch | 块 {block_ms} ms")
+    src, kind, proc_name = open_source(cap_cfg, args)
+    block_ms = int(cap_cfg.get("block_ms", 20))
 
     fe, matchers = build_matchers(src, tpl_cfgs, threshold, gate_db, refractory, min_streak)
     if not matchers:
@@ -169,6 +225,8 @@ def main(argv=None):
     last_status = 0.0
     win_best = 0.0
     last_db = -99.0
+    last_proc_check = 0.0
+    upgrade_tries = 0
 
     if args.simulate_hit and clicker is not None:
         print("[模拟] 手动触发一次命中 ...", flush=True)
@@ -181,8 +239,54 @@ def main(argv=None):
     try:
         while True:
             t0 = time.monotonic()
-            x = src.read()
+            try:
+                x = src.read()
+            except Exception as e:  # noqa: BLE001
+                print(f"\n[错误] 读取音频失败: {e}", flush=True)
+                x = np.zeros(0, np.float32)
+                time.sleep(0.3)
             elapsed = time.monotonic() - t0
+            now = time.monotonic()
+
+            # 进程级：目标进程退出/重启 -> 重连；重连失败 -> 回退设备级
+            if kind == "process" and not src.alive():
+                print("\n[进程] 目标进程已退出，尝试重连 ...", flush=True)
+                try:
+                    src.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    src = open_process_source(proc_name, block_ms)
+                    fe, matchers = build_matchers(src, tpl_cfgs, threshold, gate_db, refractory, min_streak)
+                    stream = StreamingMel(fe)
+                    print(f"[进程] 已重新连接 {proc_name}", flush=True)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[进程] 重连失败：{e}", flush=True)
+                    print("[进程] 回退到设备级采集", flush=True)
+                    src = LoopbackSource(device=cap_cfg.get("device", "auto"), block_ms=block_ms).open()
+                    kind = "device"
+                    fe, matchers = build_matchers(src, tpl_cfgs, threshold, gate_db, refractory, min_streak)
+                    stream = StreamingMel(fe)
+                    print(f"[采集] 设备级 · {src.name} | {src.rate} Hz", flush=True)
+                continue
+
+            # 设备级：目标进程启动后自动升级到进程级（最多试 3 次，失败就放弃，避免拖慢主循环）
+            if kind == "device" and upgrade_tries < 3 and now - last_proc_check > 10.0:
+                last_proc_check = now
+                new_src, new_kind = try_upgrade_to_process(kind, proc_name)
+                if new_src is not None:
+                    try:
+                        src.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    src, kind = new_src, new_kind
+                    fe, matchers = build_matchers(src, tpl_cfgs, threshold, gate_db, refractory, min_streak)
+                    stream = StreamingMel(fe)
+                    continue
+                upgrade_tries += 1
+                if upgrade_tries == 3:
+                    print("\n[进程] 进程级采集不可用，继续用设备级", flush=True)
+
             if elapsed > 2.0:
                 # 设备休眠/切换（比如锁屏、远程桌面断线）会导致采集停住
                 print(f"\n[警告] 采集停顿了 {elapsed:.1f}s，正在重开设备 ...", flush=True)

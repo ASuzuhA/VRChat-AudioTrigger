@@ -74,6 +74,29 @@ PokoPoko Farm 的钓鱼流程是：
 
 > 不方便全关的话，至少把 BGM 调小，效果也差不多。
 
+### 🎧 只听 VRChat，边放歌也没关系
+
+程序默认用的是 **进程级采集**（Windows 10 2004+ 的 Process Loopback）：
+只抓 `VRChat.exe` 这一个进程的音频，**你在电脑上放歌、看视频、开语音，一律不会进来**。
+
+启动时窗口里会打印：
+
+```
+[采集] 进程级 · VRChat.exe (PID 12345)
+[采集] 只监听这个进程，别的程序放歌/放视频都不会干扰
+```
+
+如果你的系统/声卡不支持（远程桌面、部分虚拟声卡会这样），程序会**自动退回设备级**并告诉你：
+
+```
+[进程] 进程级采集不可用：...
+[进程] 已回退到设备级（会听到整台电脑的声音）
+```
+
+退回设备级后，想不被歌声干扰，就只能靠上面那条「只开音效」，或者把音乐换到另一个声卡输出。
+
+> 相关配置：`config.json` 里的 `capture.mode`（`process` / `device`）和 `capture.process`（默认 `VRChat.exe`）
+
 ### ⚠️ 当前限制：VRChat 必须在前台
 
 程序发的是**系统级鼠标点击**，点的是"最前面的那个窗口"。
@@ -178,8 +201,13 @@ python audiotrigger.py                    # 正式运行
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `device` | `"auto"` | 采集哪个输出设备的回环。`auto` = 系统默认设备。如果你的游戏走的是耳机/独立声卡，填设备名的一部分即可（用 `--list-devices` 查） |
+| `mode` | `"process"` | `process` = 只监听指定进程（推荐，放歌也不影响）；`device` = 监听整个输出设备 |
+| `process` | `"VRChat.exe"` | 要监听的进程名。VRChat 在所有机器上都叫这个，一般不用改 |
+| `device` | `"auto"` | 仅 `mode=device` 时生效：采集哪个输出设备的回环。`auto` = 系统默认设备（用 `--list-devices` 查名字） |
 | `block_ms` | `20` | 每次读取的音频块长度（毫秒）。越小延迟越低、CPU 越高，一般不用动 |
+
+> 进程级采集失败（系统不支持、进程没启动）时会自动退回 `device` 模式，
+> 窗口里会打印原因，不会卡住。
 
 ### `detect` — 识别部分
 
@@ -356,7 +384,7 @@ python audiotrigger.py                    # 正式运行
 - **[NumPy](https://numpy.org/)** — 频谱计算和模板匹配全靠它
 - **[PyInstaller](https://pyinstaller.org/)** — 免安装 exe 的打包
 - **[Librosa](https://librosa.org/)** — 梅尔滤波器组的实现参考了它的思路（虽然这里是手写的）
-- **[ぽこぽこファーム ｜ PokoPoko Farm](https://vrchat.com/home/world/wrld_ebe64485-d8f5-48fd-a21e-6f1df3c064bf/info)** — VRC世界：PokoPoko Farm
+- **[ぽこぽこファーム ｜ PokoPoko Farm](https://vrchat.com/home/world/wrld_ebe64485-d8f5-48fd-a21e-6f1df3c064bf/info)** — 这个钓鱼玩法的舞台，感谢世界作者做出这么治愈的地方
 
 ---
 
