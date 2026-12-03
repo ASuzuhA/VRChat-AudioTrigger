@@ -1,0 +1,33 @@
+{
+  "capture": {
+    "device": "auto",
+    "block_ms": 20
+  },
+  "detect": {
+    "threshold": 0.68,
+    "min_rms_db": -60,
+    "refractory_ms": 2500,
+    "min_streak": 2,
+    "after_hit_ms": 0
+  },
+  "action": {
+    "button": "left",
+    "count": 1,
+    "interval_ms": 60,
+    "mode": "current",
+    "x": 0,
+    "y": 0,
+    "focus_window": "",
+    "recast": {
+      "enabled": true,
+      "delay_ms": 1200,
+      "count": 1
+    }
+  },
+  "templates": [
+    {
+      "path": "templates/diaoyu.wav",
+      "threshold": null
+    }
+  ]
+}

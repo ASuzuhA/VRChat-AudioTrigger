@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+atlib.py —— 声音触发器的核心库
+
+功能：
+  1. WASAPI Loopback 采集（抓“电脑正在播放的声音”，不需要麦克风）
+  2. 对数梅尔频谱 + 余弦相似度的音频模板匹配（对音量大小不敏感）
+  3. SendInput 虚拟鼠标点击 / 后台窗口消息点击
+
+只依赖 numpy 和 pyaudiowpatch。
+"""
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+import sys
+import time
+import wave
+from ctypes import wintypes
+
+import numpy as np
+
+if getattr(sys, "frozen", False):          # 打包成 exe 后
+    HERE = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    HERE = os.path.dirname(os.path.abspath(__file__))
+_LIB = os.path.join(HERE, "lib")
+if os.path.isdir(_LIB) and _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+
+# ----------------------------------------------------------------------------
+# WAV 读写（不依赖 soundfile）
+# ----------------------------------------------------------------------------
+def read_wav(path: str):
+    """读 wav -> (float32 mono,-1..1, samplerate)"""
+    with wave.open(path, "rb") as w:
+        nch = w.getnchannels()
+        sw = w.getsampwidth()
+        sr = w.getframerate()
+        raw = w.readframes(w.getnframes())
+
+    if sw == 1:
+        x = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sw == 2:
+        x = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sw == 3:
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+        v = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16)
+        v = np.where(v >= 1 << 23, v - (1 << 24), v)
+        x = v.astype(np.float32) / float(1 << 23)
+    elif sw == 4:
+        x = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"不支持的 wav 位深: {sw * 8} bit")
+
+    if nch > 1:
+        x = x.reshape(-1, nch).mean(axis=1)
+    return np.ascontiguousarray(x, dtype=np.float32), sr
+
+
+def write_wav(path: str, x: np.ndarray, sr: int):
+    """float32 mono -> 16bit wav"""
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    y = np.clip(x, -1.0, 1.0)
+    pcm = (y * 32767.0).astype("<i2")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(int(sr))
+        w.writeframes(pcm.tobytes())
+
+
+def resample_linear(x: np.ndarray, sr_from: int, sr_to: int) -> np.ndarray:
+    if sr_from == sr_to or len(x) == 0:
+        return x.astype(np.float32, copy=False)
+    n = int(round(len(x) * float(sr_to) / float(sr_from)))
+    t = np.linspace(0.0, len(x) - 1.0, n, dtype=np.float64)
+    y = np.interp(t, np.arange(len(x), dtype=np.float64), x)
+    return y.astype(np.float32)
+
+
+def trim_silence(x: np.ndarray, sr: int, rel_db: float = -28.0, pad_ms: float = 60.0) -> np.ndarray:
+    """按能量自动裁掉首尾静音，保留 pad_ms 余量。"""
+    if len(x) == 0:
+        return x
+    hop = max(1, int(sr * 0.01))
+    n = len(x) // hop
+    if n < 3:
+        return x
+    e = np.sqrt(np.mean(x[: n * hop].reshape(n, hop) ** 2, axis=1) + 1e-12)
+    db = 20.0 * np.log10(e + 1e-12)
+    thr = db.max() + rel_db
+    idx = np.where(db >= thr)[0]
+    if len(idx) == 0:
+        return x
+    pad = max(1, int(pad_ms / 10.0))
+    a = max(0, idx[0] - pad) * hop
+    b = min(len(x), (idx[-1] + 1 + pad) * hop)
+    return x[a:b]
+
+
+# ----------------------------------------------------------------------------
+# 对数梅尔前端
+# ----------------------------------------------------------------------------
+def _hz2mel(f):
+    return 2595.0 * np.log10(1.0 + f / 700.0)
+
+
+def _mel2hz(m):
+    return 700.0 * (10.0 ** (m / 2595.0) - 1.0)
+
+
+def mel_filterbank(n_mels: int, freqs: np.ndarray, fmin: float, fmax: float) -> np.ndarray:
+    mels = np.linspace(_hz2mel(fmin), _hz2mel(fmax), n_mels + 2)
+    hz = _mel2hz(mels)
+    fb = np.zeros((n_mels, len(freqs)), dtype=np.float32)
+    for i in range(n_mels):
+        lo, ce, hi = hz[i], hz[i + 1], hz[i + 2]
+        up = (freqs - lo) / max(ce - lo, 1e-9)
+        down = (hi - freqs) / max(hi - ce, 1e-9)
+        w = np.clip(np.minimum(up, down), 0.0, None)
+        s = w.sum()
+        if s > 0:
+            w = w / s
+        fb[i] = w
+    return fb
+
+
+class MelFrontend:
+    """把波形切成帧 -> log-mel 向量"""
+
+    def __init__(self, sr: int = 48000, win: int = 4096, hop: int = 240,
+                 n_mels: int = 96, fmin: float = 60.0, fmax: float = 16000.0):
+        self.sr = sr
+        self.win = win
+        self.hop = hop
+        self.n_mels = n_mels
+        self.window = np.hanning(win).astype(np.float32)
+        freqs = np.fft.rfftfreq(win, 1.0 / sr)
+        self.fb = mel_filterbank(n_mels, freqs, fmin, min(fmax, sr / 2.0 - 100.0))
+        self._fbT = self.fb.T.copy()
+
+    def mel_of_frame(self, frame: np.ndarray) -> np.ndarray:
+        spec = np.abs(np.fft.rfft(frame * self.window)) ** 2
+        mel = spec @ self._fbT
+        return np.log(np.maximum(mel, 1e-10)).astype(np.float32)
+
+    def mel_patch(self, x: np.ndarray) -> np.ndarray:
+        """整段音频 -> (T, n_mels)"""
+        if len(x) < self.win:
+            x = np.pad(x, (0, self.win - len(x)))
+        T = 1 + (len(x) - self.win) // self.hop
+        out = np.empty((T, self.n_mels), dtype=np.float32)
+        for t in range(T):
+            out[t] = self.mel_of_frame(x[t * self.hop: t * self.hop + self.win])
+        return out
+
+
+class StreamingMel:
+    """流式前端：喂入音频块，吐出按 hop 对齐的 (mel向量, rms)"""
+
+    def __init__(self, fe: MelFrontend):
+        self.fe = fe
+        self.buf = np.zeros(0, dtype=np.float32)
+        self.pos = 0      # buf[0] 的绝对样本号
+        self.next = 0     # 下一帧起点（绝对样本号）
+
+    def push(self, x: np.ndarray):
+        x = np.asarray(x, dtype=np.float32)
+        self.buf = np.concatenate([self.buf, x]) if self.buf.size else x.copy()
+        out = []
+        while self.next + self.fe.win <= self.pos + self.buf.size:
+            s = self.next - self.pos
+            frame = self.buf[s: s + self.fe.win]
+            rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
+            out.append((self.fe.mel_of_frame(frame), rms))
+            self.next += self.fe.hop
+        keep = self.next - self.pos
+        if keep > 0:
+            self.buf = self.buf[keep:]
+            self.pos = self.next
+        return out
+
+
+# ----------------------------------------------------------------------------
+# 模板匹配
+# ----------------------------------------------------------------------------
+class Template:
+    def __init__(self, name: str, path: str, fe: MelFrontend, max_frames: int = 400):
+        x, sr = read_wav(path)
+        x = resample_linear(x, sr, fe.sr)
+        x = trim_silence(x, fe.sr)
+        self.name = name
+        self.path = path
+        self.sr = fe.sr
+        self.wave = x
+        mel = fe.mel_patch(x)
+        if len(mel) > max_frames:
+            mel = mel[:max_frames]
+        mel = mel - mel.mean()
+        n = np.linalg.norm(mel)
+        self.vec = (mel / (n + 1e-9)).astype(np.float32)
+        self.frames = mel.shape[0]
+        self.dur = len(x) / float(fe.sr)
+
+
+class StreamMatcher:
+    """滚动窗口 + 余弦相似度"""
+
+    def __init__(self, template: Template, threshold: float, gate_db: float,
+                 refractory: float, min_streak: int = 2):
+        self.tpl = template
+        self.T = template.frames
+        self.flat = template.vec.reshape(-1)
+        self.win = np.zeros((self.T, self.tpl.vec.shape[1]), dtype=np.float32)
+        self.filled = 0
+        self.threshold = threshold
+        self.gate_db = gate_db
+        self.refractory = refractory
+        self.min_streak = max(1, min_streak)
+        self.streak = 0
+        self.last_hit = -1e9
+        self.last_score = 0.0
+        self.name = template.name
+
+    def push(self, mel: np.ndarray, rms: float, now: float):
+        """返回命中信息 dict 或 None"""
+        self.win = np.roll(self.win, -1, axis=0)
+        self.win[-1] = mel
+        if self.filled < self.T:
+            self.filled += 1
+            return None
+
+        w = self.win
+        wc = w - w.mean()
+        nrm = float(np.linalg.norm(wc))
+        if nrm < 1e-8:
+            return None
+        score = float(np.dot(wc.reshape(-1), self.flat) / nrm)
+        self.last_score = score
+
+        db = 20.0 * math.log10(rms + 1e-12)
+        if score >= self.threshold and db >= self.gate_db and (now - self.last_hit) >= self.refractory:
+            self.streak += 1
+            if self.streak >= self.min_streak:
+                self.streak = 0
+                self.last_hit = now
+                return {"template": self.name, "score": score, "db": db, "time": now,
+                        "wav": self.tpl.wave}
+        else:
+            self.streak = 0
+        return None
+
+
+# ----------------------------------------------------------------------------
+# WASAPI 回环采集
+# ----------------------------------------------------------------------------
+def list_devices():
+    import pyaudiowpatch as pa
+    p = pa.PyAudio()
+    rows = []
+    try:
+        for i in range(p.get_device_count()):
+            d = p.get_device_info_by_index(i)
+            rows.append({
+                "index": i,
+                "name": d["name"],
+                "in": int(d["maxInputChannels"]),
+                "out": int(d["maxOutputChannels"]),
+                "loopback": bool(d.get("isLoopbackDevice")),
+                "rate": int(d["defaultSampleRate"]),
+            })
+    finally:
+        p.terminate()
+    return rows
+
+
+class LoopbackSource:
+    def __init__(self, device="auto", block_ms: int = 20):
+        self.device = device
+        self.block_ms = block_ms
+        self.pa = None
+        self.stream = None
+        self.rate = 48000
+        self.channels = 2
+        self.name = ""
+
+    def _resolve(self):
+        import pyaudiowpatch as pa
+        p = self.pa
+        if self.device in (None, "", "auto"):
+            d = p.get_default_wasapi_loopback()
+            if d is None:
+                raise RuntimeError("找不到默认回环设备，请用 --list-devices 看看")
+            return d
+        s = str(self.device)
+        if s.isdigit():
+            return p.get_device_info_by_index(int(s))
+        low = s.lower()
+        cands = []
+        for i in range(p.get_device_count()):
+            d = p.get_device_info_by_index(i)
+            if low in str(d["name"]).lower():
+                cands.append(d)
+        if not cands:
+            raise RuntimeError(f"没有名字包含 {self.device!r} 的音频设备")
+        # 优先回环设备、能输入的
+        cands.sort(key=lambda d: (not d.get("isLoopbackDevice"), -d["maxInputChannels"]))
+        return cands[0]
+
+    def open(self):
+        import pyaudiowpatch as pa
+        self.pa = pa.PyAudio()
+        d = self._resolve()
+        self.name = d["name"]
+        self.rate = int(d["defaultSampleRate"])
+        ch = int(d["maxInputChannels"])
+        if ch <= 0:
+            raise RuntimeError(f"设备 {d['name']} 没有输入通道，不是回环设备")
+        self.channels = min(ch, 2)
+        self.block = max(256, int(self.rate * self.block_ms / 1000.0))
+        self.stream = self.pa.open(
+            format=pa.paFloat32,
+            channels=self.channels,
+            rate=self.rate,
+            input=True,
+            input_device_index=d["index"],
+            frames_per_buffer=self.block,
+        )
+        return self
+
+    def read(self) -> np.ndarray:
+        raw = self.stream.read(self.block, exception_on_overflow=False)
+        x = np.frombuffer(raw, dtype=np.float32)
+        if self.channels > 1:
+            x = x.reshape(-1, self.channels).mean(axis=1)
+        return x.astype(np.float32)
+
+    def close(self):
+        try:
+            if self.stream:
+                self.stream.stop_stream()
+                self.stream.close()
+        finally:
+            if self.pa:
+                self.pa.terminate()
+            self.stream = None
+            self.pa = None
+
+    def reopen(self):
+        self.close()
+        time.sleep(0.25)
+        self.open()
+        return self
+
+
+# ----------------------------------------------------------------------------
+# 鼠标点击（SendInput）
+# ----------------------------------------------------------------------------
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+INPUT_MOUSE = 0
+
+_WPARAM = ctypes.wintypes.WPARAM if hasattr(ctypes, "wintypes") else ctypes.c_size_t
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG))]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG))]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+user32.SendInput.restype = wintypes.UINT
+
+
+def send_mouse(flags: int, dx: int = 0, dy: int = 0):
+    inp = INPUT(type=INPUT_MOUSE,
+                mi=MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=flags,
+                              time=0, dwExtraInfo=None))
+    n = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+    return n == 1
+
+
+def get_cursor():
+    pt = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    return pt.x, pt.y
+
+
+def set_cursor(x: int, y: int):
+    user32.SetCursorPos(int(x), int(y))
+
+
+def find_window(title_substr: str):
+    """按标题包含匹配，返回 hwnd（只找可见窗口）"""
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n == 0:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        if title_substr.lower() in buf.value.lower():
+            found.append((hwnd, buf.value))
+            return False
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    return found[0] if found else (None, None)
+
+
+def foreground_window(title_substr: str) -> bool:
+    hwnd, _ = find_window(title_substr)
+    if not hwnd:
+        return False
+    user32.ShowWindow(hwnd, 9)          # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    time.sleep(0.12)
+    return True
+
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_ABSOLUTE = 0x8000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+
+try:                                   # 让坐标是真实像素，避免缩放屏对不上
+    user32.SetProcessDPIAware()
+except Exception:                      # noqa: BLE001
+    pass
+
+
+def virtual_screen():
+    vx = user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+    vy = user32.GetSystemMetrics(77)   # SM_YVIRTUALSCREEN
+    vw = user32.GetSystemMetrics(78)   # SM_CXVIRTUALSCREEN
+    vh = user32.GetSystemMetrics(79)   # SM_CYVIRTUALSCREEN
+    return vx, vy, vw, vh
+
+
+def send_click_at(x: int, y: int, down_flag: int, up_flag: int) -> bool:
+    """一次 SendInput 完成：绝对移动 + 按下 + 抬起（比先 SetCursorPos 更稳）"""
+    vx, vy, vw, vh = virtual_screen()
+    ax = int(round((x - vx) * 65535.0 / max(vw - 1, 1)))
+    ay = int(round((y - vy) * 65535.0 / max(vh - 1, 1)))
+    arr = (INPUT * 3)()
+    for i in range(3):
+        arr[i].type = INPUT_MOUSE
+    arr[0].mi = MOUSEINPUT(dx=ax, dy=ay, mouseData=0,
+                           dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                           time=0, dwExtraInfo=None)
+    arr[1].mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=None)
+    arr[2].mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=None)
+    return user32.SendInput(3, arr, ctypes.sizeof(INPUT)) == 3
+
+
+class Clicker:
+    """按键/位置点击"""
+
+    LEFT = (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    RIGHT = (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+    MIDDLE = (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP)
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg or {}
+        self.button = str(self.cfg.get("button", "left")).lower()
+        self.count = max(1, int(self.cfg.get("count", 1)))
+        self.gap = float(self.cfg.get("interval_ms", 60)) / 1000.0
+        self.mode = str(self.cfg.get("mode", "current")).lower()
+        self.x = int(self.cfg.get("x", 0))
+        self.y = int(self.cfg.get("y", 0))
+        self.focus = str(self.cfg.get("focus_window", "") or "")
+
+    def _flags(self):
+        return {"left": self.LEFT, "right": self.RIGHT, "middle": self.MIDDLE}.get(self.button, self.LEFT)
+
+    def do(self, count=None):
+        down, up = self._flags()
+        if self.focus:
+            foreground_window(self.focus)
+        fixed = self.mode in ("fixed", "pos", "point")
+        n = self.count if count is None else max(1, int(count))
+        for i in range(n):
+            if fixed:
+                send_click_at(self.x, self.y, down, up)
+            else:
+                send_mouse(down)
+                send_mouse(up)
+            if i + 1 < n:
+                time.sleep(self.gap)
