@@ -19,6 +19,7 @@ import argparse
 import json
 import math
 import os
+import random
 import sys
 import threading
 import time
@@ -150,21 +151,86 @@ def main(argv=None):
         recast_count = max(1, int(args.recast_count))
         recast_on = clicker is not None
 
+    # 拟人化：随机反应时间、随机按压时长、补点延迟抖动
+    hum_cfg = cfg.get("humanize") or {}
+    hum_on = bool(hum_cfg.get("enabled", True)) and clicker is not None
+    rx_min = max(0.0, float(hum_cfg.get("reaction_ms_min", 0)) / 1000.0)
+    rx_max = max(rx_min, float(hum_cfg.get("reaction_ms_max", 0)) / 1000.0)
+    hold_min = max(1.0, float(hum_cfg.get("hold_ms_min", 30)))
+    hold_max = max(hold_min, float(hum_cfg.get("hold_ms_max", 90)))
+    recast_jitter = max(0.0, float(hum_cfg.get("recast_jitter_ms", 350)) / 1000.0)
+    rhythm_drift = max(0.0, float(hum_cfg.get("rhythm_drift_ms", 60)) / 1000.0)
+    rare_chance = min(1.0, max(0.0, float(hum_cfg.get("rare_pause_chance", 0.03))))
+    rare_min = max(0.0, float(hum_cfg.get("rare_pause_ms_min", 400)) / 1000.0)
+    rare_max = max(rare_min, float(hum_cfg.get("rare_pause_ms_max", 900)) / 1000.0)
+    rhythm = [recast_delay]          # 当前节奏（随机游走）
+
+    def press():
+        """点一下。默认同步、零延迟（和旧版一致），按住时长可选"""
+        if hum_on and hold_max > 0:
+            # 三角分布：多数落在中间，偶尔偏长，比均匀分布更像手
+            mid = hold_min + (hold_max - hold_min) * 0.4
+            return clicker.do(hold_ms=random.triangular(hold_min, hold_max, mid))
+        return clicker.do()
+
     def schedule_recast():
+        delay = recast_delay
+        if hum_on:
+            # 节奏随机游走：连续几杆会整体偏快或偏慢，像人的状态起伏
+            if rhythm_drift > 0:
+                rhythm[0] = min(2.8, max(1.85, rhythm[0] + random.gauss(0.0, rhythm_drift)))
+            delay = rhythm[0] + random.uniform(0.0, recast_jitter)
+            # 偶发走神：小概率多停一会儿
+            if rare_chance > 0 and random.random() < rare_chance:
+                delay += random.uniform(rare_min, rare_max)
+                print(f"\r[人类行为] 这杆慢了 {delay:.2f}s" + " " * 30, flush=True)
+
         def fire():
             try:
-                clicker.do(count=recast_count)
-                print(f"\r[{time.strftime('%H:%M:%S')}] 补点 {recast_count} 次（抛竿）" + " " * 20,
+                press()
+                print(f"\r[{time.strftime('%H:%M:%S')}] 补点 {recast_count} 次（抛竿，{delay:.2f}s）" + " " * 10,
                       flush=True)
             except Exception as e:  # noqa: BLE001
                 print(f"\r[错误] 补点失败: {e}" + " " * 20, flush=True)
-        t = threading.Timer(recast_delay, fire)
+        t = threading.Timer(delay, fire)
         t.daemon = True
         t.start()
+
+    def click_after_reaction():
+        """收到命中立刻点收杆（同步，和旧版一致），再安排补点"""
+        try:
+            ok = press()
+            mark = "SendInput 成功" if ok else "SendInput 失败!"
+            print(f"\r[{time.strftime('%H:%M:%S')}] 已点击（收杆，{mark}）" + " " * 6, flush=True)
+            if recast_on:
+                schedule_recast()
+                print(f"\r            -> 稍后补点抛竿" + " " * 30, flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"\r[错误] 点击失败: {e}" + " " * 20, flush=True)
+
+    # 权限检查：目标进程若以管理员运行，普通权限的点击会被系统静默丢弃
+    if clicker is not None:
+        try:
+            targets = atlib.find_pids_by_name("VRChat")
+            if targets:
+                tgt = max((atlib.process_integrity_rid(p) or 0) for p in targets)
+                me = atlib.process_integrity_rid(os.getpid()) or 0
+                if tgt > me:
+                    print("!" * 62)
+                    print("[警告] VRChat 以管理员权限运行，本程序是普通权限。")
+                    print("       Windows 会丢弃这种跨权限的模拟点击（日志显示成功但游戏没反应）。")
+                    print("       解决：右键 AudioTrigger.exe → 以管理员身份运行，")
+                    print("             或双击同目录的「以管理员运行.bat」。")
+                    print("!" * 62)
+        except Exception:  # noqa: BLE001
+            pass
 
     print(f"[模式] {'仅测试（不点击）' if args.test else '命中即点击'} | Ctrl+C 退出")
     if recast_on:
         print(f"[动作] 命中后 {recast_delay:.2f}s 自动补点 {recast_count} 次（抛竿）")
+    if hum_on:
+        print(f"[拟人] 反应 {rx_min*1000:.0f}~{rx_max*1000:.0f} ms，按压 {hold_min if hold_max>0 else 0:.0f}~{hold_max:.0f} ms，"
+              f"补点额外 +0~{recast_jitter*1000:.0f} ms")
     if args.test:
         print(">>> 注意：测试模式只显示「命中」，不会点鼠标。要自动点击请用 启动监听.bat")
     elif str(act_cfg.get("mode", "current")).lower() != "current":
@@ -176,14 +242,12 @@ def main(argv=None):
     last_status = 0.0
     win_best = 0.0
     last_db = -99.0
+    last_sound = time.monotonic()
+    warned_silent = False
 
     if args.simulate_hit and clicker is not None:
         print("[模拟] 手动触发一次命中 ...", flush=True)
-        clicker.do()
-        print("            -> 已点击（收杆）", flush=True)
-        if recast_on:
-            schedule_recast()
-            print(f"            -> {recast_delay:.1f}s 后补点抛竿", flush=True)
+        click_after_reaction()
 
     try:
         while True:
@@ -221,16 +285,23 @@ def main(argv=None):
                     print(f"[{time.strftime('%H:%M:%S')}] 命中 #{hits}  {hit['template']}  "
                           f"相似度 {hit['score']:.3f}  音量 {hit['db']:.1f} dB", flush=True)
                     if clicker is not None:
-                        clicker.do()
-                        print("            -> 已点击（收杆）", flush=True)
-                        if recast_on:
-                            schedule_recast()
-                            print(f"            -> {recast_delay:.1f}s 后补点抛竿", flush=True)
+                        click_after_reaction()
                     if args.once and not recast_on:
                         return 0
                     if cooldown_hit > 0:
                         time.sleep(cooldown_hit)
                     break
+
+            # 长时间收不到任何声音 -> 提示设备可能选错
+            if last_db > -70.0:
+                last_sound = now
+            elif (now - last_sound > 10.0) and not warned_silent:
+                warned_silent = True
+                print("\n" + "!" * 62)
+                print("[提示] 已经 10 秒没收到任何声音，可能是采集设备选错了。")
+                print("       用  AudioTrigger.exe --list-devices  看设备列表，")
+                print("       再把设备名的一部分填进 config.json 的 capture.device")
+                print("!" * 62)
 
             # 每秒刷一次状态，让人一眼看出程序还活着
             if now - last_status >= 1.0:

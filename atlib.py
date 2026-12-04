@@ -333,6 +333,19 @@ class LoopbackSource:
         return self
 
     def read(self) -> np.ndarray:
+        # 非阻塞：设备没在出声时 read() 会无限阻塞，导致心跳停住、看起来"挂了"
+        deadline = time.monotonic() + 0.5
+        while True:
+            try:
+                avail = self.stream.get_read_available()
+            except Exception:  # noqa: BLE001
+                avail = self.block
+            if avail >= self.block:
+                break
+            if time.monotonic() > deadline:
+                return np.zeros(0, np.float32)   # 这段时间没数据
+            time.sleep(0.005)
+
         raw = self.stream.read(self.block, exception_on_overflow=False)
         x = np.frombuffer(raw, dtype=np.float32)
         if self.channels > 1:
@@ -507,17 +520,94 @@ class Clicker:
     def _flags(self):
         return {"left": self.LEFT, "right": self.RIGHT, "middle": self.MIDDLE}.get(self.button, self.LEFT)
 
-    def do(self, count=None):
+    def do(self, count=None, hold_ms=None):
         down, up = self._flags()
         if self.focus:
             foreground_window(self.focus)
         fixed = self.mode in ("fixed", "pos", "point")
         n = self.count if count is None else max(1, int(count))
+        hold = max(0.0, float(hold_ms or 0)) / 1000.0
+        ok_all = True
         for i in range(n):
             if fixed:
-                send_click_at(self.x, self.y, down, up)
+                ok_all = send_click_at(self.x, self.y, down, up) and ok_all
+            elif hold > 0:
+                # 按住一小会儿再松开，像真人按键那样
+                ok_all = send_mouse(down) and ok_all
+                time.sleep(hold)
+                ok_all = send_mouse(up) and ok_all
             else:
-                send_mouse(down)
-                send_mouse(up)
+                ok_all = send_mouse(down) and ok_all
+                ok_all = send_mouse(up) and ok_all
             if i + 1 < n:
                 time.sleep(self.gap)
+        return ok_all
+
+# ----------------------------------------------------------------------------
+# 进程权限检查：VRChat 若以管理员运行，普通权限的点击会被系统丢弃
+# ----------------------------------------------------------------------------
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_a32 = ctypes.WinDLL("advapi32", use_last_error=True)
+_k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+_k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+_k32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+_k32.Process32FirstW.restype = wintypes.BOOL
+_k32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+_k32.Process32NextW.restype = wintypes.BOOL
+_k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+_k32.OpenProcess.restype = wintypes.HANDLE
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+
+def find_pids_by_name(name: str):
+    want = name.lower()
+    if not want.endswith(".exe"):
+        want += ".exe"
+    snap = _k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    out = []
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return out
+    try:
+        e = _PROCESSENTRY32W()
+        e.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = _k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            if e.szExeFile.lower() == want:
+                out.append(int(e.th32ProcessID))
+            ok = _k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        _k32.CloseHandle(snap)
+    return out
+
+
+def process_integrity_rid(pid: int):
+    """返回完整性级别 RID：0x1000=Low 0x2000=Medium 0x3000=High 0x4000=System"""
+    h = _k32.OpenProcess(0x1000, False, pid)     # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        tok = ctypes.c_void_p()
+        if not _a32.OpenProcessToken(h, 0x0008, ctypes.byref(tok)):   # TOKEN_QUERY
+            return None
+        size = wintypes.DWORD(0)
+        _a32.GetTokenInformation(tok, 25, None, 0, ctypes.byref(size))
+        buf = ctypes.create_string_buffer(size.value)
+        if not _a32.GetTokenInformation(tok, 25, buf, size, ctypes.byref(size)):
+            return None
+        sid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+        cnt = ctypes.cast(sid, ctypes.POINTER(ctypes.c_ubyte))[1]
+        sub = ctypes.cast(sid + 8, ctypes.POINTER(ctypes.c_ulong))
+        return int(sub[cnt - 1])
+    finally:
+        _k32.CloseHandle(h)
+
+
+def is_self_elevated() -> bool:
+    return (process_integrity_rid(os.getpid()) or 0) >= 0x3000
