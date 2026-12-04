@@ -270,6 +270,85 @@ python audiotrigger.py                    # 正式运行
 
 ---
 
+## 📦 自己打包发布版（Releases 里的 zip 怎么来的）
+
+Releases 里那个 `VRChat-AudioTrigger-vX.Y.Z.zip` 就是照下面这套流程做出来的，
+你可以照着重打一份（比如改了代码想发自己的版本）。
+
+### 1. 准备环境
+
+```bash
+pip install -r requirements.txt
+pip install pyinstaller
+```
+
+> 建议用 **Python 3.11 64 位** —— 和官方包一致，兼容性最好。
+
+### 2. 打成文件夹版（推荐 onedir）
+
+一行搞定（cmd 和 PowerShell 都适用，别手抄折行）：
+
+```
+pyinstaller --noconfirm --clean --onedir --console --name AudioTrigger --paths . --paths lib --hidden-import pyaudiowpatch --hidden-import numpy --hidden-import doctor --hidden-import atlib audiotrigger.py
+```
+
+> 如果你是从仓库根目录跑的，`--paths .` 和 `--paths lib` 里的 `lib` 是自动安装依赖时生成的目录；
+> 没有的话删掉这个参数（依赖已经装在 Python 环境里了）。
+
+产物在 `dist\AudioTrigger\`：
+
+```
+AudioTrigger\
+├─ AudioTrigger.exe      ← 只有几 MB
+└─ _internal\            ← 依赖全在里面（几十 MB）
+```
+
+> ⚠️ **不要用 `--onefile`**。它会把所有东西塞进一个 exe，双击后要先解压到临时目录，
+> 首次启动可能要 10~30 秒，用户会以为"点了没反应"。onedir 是秒开的。
+
+### 3. 组装发布包
+
+在 `dist\AudioTrigger\` 里补上这几个文件：
+
+| 从仓库复制 | 说明 |
+|---|---|
+| `config.json` | 参数配置 |
+| `templates\diaoyu.wav` | 模板音效 |
+| `以管理员运行.bat` | 必需，普通权限点击进不了游戏 |
+| `启动监听.bat` / `测试模式.bat` / `诊断.bat` | 可选 |
+
+然后整个文件夹压缩成 zip（**要带顶层文件夹**，别把文件散着压）：
+
+```powershell
+Compress-Archive -Path "dist\AudioTrigger" -DestinationPath "VRChat-AudioTrigger-vX.Y.Z.zip"
+```
+
+得到的大约 **19 MB**。
+
+### 4. 发到 GitHub Releases
+
+网页操作就行：
+
+1. 仓库页右侧 → **Releases** → **Draft a new release**
+2. Tag 填 `vX.Y.Z`（比如 `v1.2.0`）→ 创建 tag
+3. 标题、说明随便写
+4. 把刚才的 zip 拖进 **Attach binaries** 区域
+5. **Publish release**
+
+命令行也可以，但需要 token，网页更省事。
+
+### 5. 常见坑
+
+| 现象 | 原因 |
+|---|---|
+| 双击 exe 闪一下就没了 | 用了 `--onefile`，等十几秒就好；或者缺少 VC++ 运行库 |
+| 报 `ModuleNotFoundError: atlib` | 忘了加 `--hidden-import atlib` |
+| 报 `ModuleNotFoundError: doctor` | 忘了加 `--hidden-import doctor` |
+| 点 `诊断.bat` 没反应 | `doctor.py` 没被打进去，同上 |
+| 用户点了没反应 | 没用管理员权限启动，见「必须以管理员身份运行」 |
+| 杀软报毒 | PyInstaller 打包的通病，属于误报，可以用源码运行 |
+
+---
 ## ⚙️ 配置详解
 
 配置文件是根目录的 **`config.json`**，用记事本就能改，改完**要重启程序**才生效。
