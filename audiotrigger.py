@@ -89,6 +89,8 @@ def main(argv=None):
                     help="立即模拟一次命中（验证点击和补点，不用真的钓鱼）")
     ap.add_argument("--recast-delay", type=float, default=None,
                     help="收杆后多少毫秒补点抛竿（覆盖 config.json）")
+    ap.add_argument("--reaction", type=float, default=None,
+                    help="收杆前等待毫秒数（默认 0 = 立即点击）")
     ap.add_argument("--recast-count", type=int, default=None,
                     help="补点抛竿几次（覆盖 config.json）")
     args = ap.parse_args(argv)
@@ -163,7 +165,30 @@ def main(argv=None):
     rare_chance = min(1.0, max(0.0, float(hum_cfg.get("rare_pause_chance", 0.03))))
     rare_min = max(0.0, float(hum_cfg.get("rare_pause_ms_min", 400)) / 1000.0)
     rare_max = max(rare_min, float(hum_cfg.get("rare_pause_ms_max", 900)) / 1000.0)
+    # 收杆侧：小概率"慢一拍"、极小概率"长走神"
+    react_rare_chance = min(1.0, max(0.0, float(hum_cfg.get("reaction_rare_chance", 0.03))))
+    react_rare_min = max(0.0, float(hum_cfg.get("reaction_rare_ms_min", 300)) / 1000.0)
+    react_rare_max = max(react_rare_min, float(hum_cfg.get("reaction_rare_ms_max", 600)) / 1000.0)
+    # 抛竿侧：极小概率长走神
+    deep_chance = min(1.0, max(0.0, float(hum_cfg.get("deep_pause_chance", 0.005))))
+    deep_min = max(0.0, float(hum_cfg.get("deep_pause_ms_min", 2000)) / 1000.0)
+    deep_max = max(deep_min, float(hum_cfg.get("deep_pause_ms_max", 4000)) / 1000.0)
+
+    def sample_reaction():
+        """人类反应时间：对数正态（多数偏快，少数拖长）+ 小概率慢一拍"""
+        if rx_max <= 0:
+            return 0.0
+        lo = rx_min if rx_min > 0 else 0.05
+        med = max(0.05, (lo + rx_max) * 0.5 * 0.85)
+        v = random.lognormvariate(math.log(med), 0.32)
+        v = min(max(v, lo), rx_max * 1.8)
+        if react_rare_chance > 0 and random.random() < react_rare_chance:
+            v += random.uniform(react_rare_min, react_rare_max)
+        return v
+
     rhythm = [recast_delay]          # 当前节奏（随机游走）
+    if args.reaction is not None:    # 命令行覆盖反应时间
+        rx_min = rx_max = max(0.0, float(args.reaction) / 1000.0)
 
     def press():
         """点一下。默认同步、零延迟（和旧版一致），按住时长可选"""
@@ -184,6 +209,10 @@ def main(argv=None):
             if rare_chance > 0 and random.random() < rare_chance:
                 delay += random.uniform(rare_min, rare_max)
                 print(f"\r[人类行为] 这杆慢了 {delay:.2f}s" + " " * 30, flush=True)
+            # 极小概率长走神
+            elif deep_chance > 0 and random.random() < deep_chance:
+                delay += random.uniform(deep_min, deep_max)
+                print(f"\r[人类行为] 走神了，这杆 {delay:.2f}s" + " " * 30, flush=True)
 
         def fire():
             try:
@@ -197,16 +226,27 @@ def main(argv=None):
         t.start()
 
     def click_after_reaction():
-        """收到命中立刻点收杆（同步，和旧版一致），再安排补点"""
-        try:
-            ok = press()
-            mark = "SendInput 成功" if ok else "SendInput 失败!"
-            print(f"\r[{time.strftime('%H:%M:%S')}] 已点击（收杆，{mark}）" + " " * 6, flush=True)
-            if recast_on:
-                schedule_recast()
-                print(f"\r            -> 稍后补点抛竿" + " " * 30, flush=True)
-        except Exception as e:  # noqa: BLE001
-            print(f"\r[错误] 点击失败: {e}" + " " * 20, flush=True)
+        """收到命中后点收杆；反应时间 >0 时延迟执行，默认 0 = 立刻点"""
+        delay = sample_reaction()
+
+        def fire():
+            try:
+                ok = press()
+                mark = "SendInput 成功" if ok else "SendInput 失败!"
+                extra = f"，反应 {delay * 1000:.0f} ms" if delay > 0 else ""
+                print(f"\r[{time.strftime('%H:%M:%S')}] 已点击（收杆{extra}，{mark}）" + " " * 6, flush=True)
+                if recast_on:
+                    schedule_recast()
+                    print(f"\r            -> 稍后补点抛竿" + " " * 30, flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"\r[错误] 点击失败: {e}" + " " * 20, flush=True)
+
+        if delay <= 0:
+            fire()
+        else:
+            t = threading.Timer(delay, fire)
+            t.daemon = True
+            t.start()
 
     # 权限检查：目标进程若以管理员运行，普通权限的点击会被系统静默丢弃
     if clicker is not None:
@@ -229,8 +269,9 @@ def main(argv=None):
     if recast_on:
         print(f"[动作] 命中后 {recast_delay:.2f}s 自动补点 {recast_count} 次（抛竿）")
     if hum_on:
-        print(f"[拟人] 反应 {rx_min*1000:.0f}~{rx_max*1000:.0f} ms，按压 {hold_min if hold_max>0 else 0:.0f}~{hold_max:.0f} ms，"
-              f"补点额外 +0~{recast_jitter*1000:.0f} ms")
+        print(f"[拟人] 反应 {rx_min*1000:.0f}~{rx_max*1000:.0f} ms（对数正态），"
+              f"慢一拍 {react_rare_chance*100:.0f}% +{react_rare_min*1000:.0f}~{react_rare_max*1000:.0f} ms")
+        print(f"[拟人] 补点额外 +0~{recast_jitter*1000:.0f} ms，走神 {rare_chance*100:.0f}% / 长走神 {deep_chance*100:.1f}%")
     if args.test:
         print(">>> 注意：测试模式只显示「命中」，不会点鼠标。要自动点击请用 启动监听.bat")
     elif str(act_cfg.get("mode", "current")).lower() != "current":
