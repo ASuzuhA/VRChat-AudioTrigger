@@ -4,11 +4,10 @@
 atlib.py —— 声音触发器的核心库
 
 功能：
-  1. WASAPI Loopback 采集（抓“电脑正在播放的声音”，不需要麦克风）
+  1. WASAPI 设备回环和窗口枚举（进程回环见 capture.py）
   2. 对数梅尔频谱 + 余弦相似度的音频模板匹配（对音量大小不敏感）
   3. SendInput 虚拟鼠标点击 / 后台窗口消息点击
 
-只依赖 numpy 和 pyaudiowpatch。
 """
 from __future__ import annotations
 
@@ -20,8 +19,6 @@ import time
 import wave
 from ctypes import wintypes
 
-import numpy as np
-
 if getattr(sys, "frozen", False):          # 打包成 exe 后
     HERE = os.path.dirname(os.path.abspath(sys.executable))
 else:
@@ -29,6 +26,8 @@ else:
 _LIB = os.path.join(HERE, "lib")
 if os.path.isdir(_LIB) and _LIB not in sys.path:
     sys.path.insert(0, _LIB)
+
+import numpy as np
 
 
 # ----------------------------------------------------------------------------
@@ -434,8 +433,12 @@ def set_cursor(x: int, y: int):
     user32.SetCursorPos(int(x), int(y))
 
 
-def find_window(title_substr: str):
-    """按标题包含匹配，返回 hwnd（只找可见窗口）"""
+user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+
+def list_windows():
+    """列出有标题的可见顶层窗口，返回 (hwnd, pid, title) 列表。"""
     found = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -447,13 +450,21 @@ def find_window(title_substr: str):
             return True
         buf = ctypes.create_unicode_buffer(n + 1)
         user32.GetWindowTextW(hwnd, buf, n + 1)
-        if title_substr.lower() in buf.value.lower():
-            found.append((hwnd, buf.value))
-            return False
+        pid = wintypes.DWORD()
+        if buf.value and user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) and pid.value:
+            found.append((hwnd, pid.value, buf.value))
         return True
 
     user32.EnumWindows(_cb, 0)
-    return found[0] if found else (None, None)
+    return found
+
+
+def find_window(title_substr: str):
+    """点击前按标题子串找到第一个可见窗口。"""
+    for hwnd, _, title in list_windows():
+        if title_substr.lower() in title.lower():
+            return hwnd, title
+    return None, None
 
 
 def foreground_window(title_substr: str) -> bool:

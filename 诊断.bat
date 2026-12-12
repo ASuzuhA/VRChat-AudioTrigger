@@ -6,4 +6,4 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-"%PYEXE%" doctor.py
+"%PYEXE%" doctor.py %*

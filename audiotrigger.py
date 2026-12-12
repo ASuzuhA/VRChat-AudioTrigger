@@ -6,6 +6,8 @@ audiotrigger.py —— 听到固定音频就点一下鼠标
 用法：
   python audiotrigger.py                      # 按 config.json 正常工作
   python audiotrigger.py --test               # 只打印命中，不点击（校准阈值用）
+  python audiotrigger.py --test --process VRChat.exe  # 只听游戏进程
+  python audiotrigger.py --list-windows       # 查看窗口标题和 PID
   python audiotrigger.py --list-devices       # 列出所有音频设备
   python audiotrigger.py --device 远程音频    # 临时指定设备（名字包含即可）
   python audiotrigger.py --threshold 0.7      # 临时改阈值
@@ -16,7 +18,6 @@ audiotrigger.py —— 听到固定音频就点一下鼠标
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import os
 import random
@@ -31,17 +32,8 @@ else:
 sys.path.insert(0, HERE)
 
 import atlib
-from atlib import (Clicker, LoopbackSource, MelFrontend, StreamMatcher,
-                   StreamingMel, Template)
-
-
-def load_config(path: str) -> dict:
-    if not os.path.isfile(path):
-        print(f"[错误] 找不到配置文件: {path}")
-        print("       请把 config.json 和本程序放在同一个文件夹里。")
-        sys.exit(2)
-    with open(path, "r", encoding="utf-8-sig") as f:
-        return json.load(f)
+from atlib import Clicker, MelFrontend, StreamMatcher, StreamingMel, Template
+from capture import ProcessLoopbackSource, add_source_arguments, load_config, make_source
 
 
 def build_matchers(src, tpl_cfgs, threshold, gate_db, refractory, min_streak):
@@ -66,23 +58,15 @@ def build_matchers(src, tpl_cfgs, threshold, gate_db, refractory, min_streak):
     return fe, matchers
 
 
-def open_source(cap_cfg, args):
-    """打开采集源（设备级回环）"""
-    device = args.device if args.device is not None else cap_cfg.get("device", "auto")
-    block_ms = int(cap_cfg.get("block_ms", 20))
-    src = LoopbackSource(device=device, block_ms=block_ms).open()
-    print(f"[采集] {src.name} | {src.rate} Hz | {src.channels} ch | 块 {block_ms} ms")
-    return src
-
-
 def main(argv=None):
     ap = argparse.ArgumentParser(description="固定音频 -> 自动点击")
     ap.add_argument("--config", default=os.path.join(HERE, "config.json"))
-    ap.add_argument("--device", default=None)
+    add_source_arguments(ap)
     ap.add_argument("--threshold", type=float, default=None)
     ap.add_argument("--test", action="store_true", help="只显示命中，不点击")
     ap.add_argument("--once", action="store_true", help="命中一次后退出")
     ap.add_argument("--list-devices", action="store_true")
+    ap.add_argument("--list-windows", action="store_true", help="列出可见窗口的标题和 PID")
     ap.add_argument("--list-templates", action="store_true")
     ap.add_argument("--doctor", action="store_true", help="一键诊断（设备/匹配/点击）")
     ap.add_argument("--simulate-hit", action="store_true",
@@ -95,9 +79,11 @@ def main(argv=None):
                     help="补点抛竿几次（覆盖 config.json）")
     args = ap.parse_args(argv)
 
-    if args.doctor:
-        import doctor
-        return doctor.main()
+    if args.list_windows:
+        print("     PID  窗口标题")
+        for _, pid, title in atlib.list_windows():
+            print(f"{pid:8}  {title}")
+        return 0
 
     if args.list_devices:
         print(f"{'idx':>4}  {'loop':<5}{'in':>3}{'out':>4}{'rate':>7}  名字")
@@ -106,27 +92,45 @@ def main(argv=None):
                   f"{d['in']:>3}{d['out']:>4}{d['rate']:>7}  {d['name']}")
         return 0
 
-    cfg = load_config(args.config)
-    cap_cfg = cfg.get("capture", {})
-    det_cfg = cfg.get("detect", {})
-    act_cfg = cfg.get("action", {})
-    tpl_cfgs = cfg.get("templates", [])
+    try:
+        cfg = load_config(args.config)
+    except (OSError, ValueError) as e:
+        print(f"[错误] 无法读取配置文件 {args.config}: {e}")
+        return 2
 
     if args.list_templates:
-        for t in tpl_cfgs:
+        for t in cfg.get("templates", []):
             p = t["path"] if isinstance(t, dict) else str(t)
             p = p if os.path.isabs(p) else os.path.join(HERE, p)
             print(("OK   " if os.path.isfile(p) else "缺失 ") + p)
         return 0
 
-    device = args.device if args.device is not None else cap_cfg.get("device", "auto")
+    try:
+        src = make_source(cfg.get("capture", {}), args)
+        if args.doctor:
+            import doctor
+            return doctor.diagnose(src, test=args.test)
+        src.open()
+    except (OSError, ValueError, RuntimeError, ImportError) as e:
+        print(f"[错误] 无法采集音频: {e}")
+        return 2
+    try:
+        print(f"[采集] {src.name} | {src.rate} Hz | {src.channels} ch | 块 {src.block_ms} ms")
+        return listen(src, cfg, args)
+    finally:
+        src.close()
+
+
+def listen(src, cfg, args):
+    process_mode = isinstance(src, ProcessLoopbackSource)
+    det_cfg = cfg.get("detect", {})
+    act_cfg = cfg.get("action", {})
+    tpl_cfgs = cfg.get("templates", [])
     threshold = args.threshold if args.threshold is not None else float(det_cfg.get("threshold", 0.72))
     gate_db = float(det_cfg.get("min_rms_db", -55.0))
     refractory = float(det_cfg.get("refractory_ms", 1500)) / 1000.0
     min_streak = int(det_cfg.get("min_streak", 2))
     cooldown_hit = float(det_cfg.get("after_hit_ms", 0)) / 1000.0
-
-    src = open_source(cap_cfg, args)
 
     fe, matchers = build_matchers(src, tpl_cfgs, threshold, gate_db, refractory, min_streak)
     if not matchers:
@@ -135,11 +139,11 @@ def main(argv=None):
         print("     （运行时去触发一次那个声音，程序会自动裁掉静音）")
         print("  2) 打开 config.json，把 templates[0].path 改成 templates/target.wav")
         print("  3) 重新运行本程序")
-        src.close()
         return 2
 
     stream = StreamingMel(fe)
     clicker = None if args.test else Clicker(act_cfg)
+    stopped = threading.Event()
 
     # 命中后补点（收杆 -> 再抛竿），独立线程定时，不依赖音频流
     recast_cfg = act_cfg.get("recast") or {}
@@ -215,6 +219,8 @@ def main(argv=None):
                 print(f"\r[人类行为] 走神了，这杆 {delay:.2f}s" + " " * 30, flush=True)
 
         def fire():
+            if stopped.is_set():
+                return
             try:
                 press()
                 print(f"\r[{time.strftime('%H:%M:%S')}] 补点 {recast_count} 次（抛竿，{delay:.2f}s）" + " " * 10,
@@ -230,6 +236,8 @@ def main(argv=None):
         delay = sample_reaction()
 
         def fire():
+            if stopped.is_set():
+                return
             try:
                 ok = press()
                 mark = "SendInput 成功" if ok else "SendInput 失败!"
@@ -273,7 +281,7 @@ def main(argv=None):
               f"慢一拍 {react_rare_chance*100:.0f}% +{react_rare_min*1000:.0f}~{react_rare_max*1000:.0f} ms")
         print(f"[拟人] 补点额外 +0~{recast_jitter*1000:.0f} ms，走神 {rare_chance*100:.0f}% / 长走神 {deep_chance*100:.1f}%")
     if args.test:
-        print(">>> 注意：测试模式只显示「命中」，不会点鼠标。要自动点击请用 启动监听.bat")
+        print(">>> 仅测试，不会点击。正式监听时保留相同的音源参数，去掉 --test。")
     elif str(act_cfg.get("mode", "current")).lower() != "current":
         print(">>> 提醒：当前是 fixed 模式，会先移动光标再点。")
         print("    VRChat 是锁定鼠标视角的游戏，移动光标会把镜头转走，建议改回 current。")
@@ -295,14 +303,19 @@ def main(argv=None):
             t0 = time.monotonic()
             try:
                 x = src.read()
+            except EOFError as e:
+                print(f"\n[停止] {e}，已停止监听。")
+                return 0
             except Exception as e:  # noqa: BLE001
                 print(f"\n[错误] 读取音频失败: {e}", flush=True)
-                x = np.zeros(0, np.float32)
+                if process_mode:
+                    return 2
                 time.sleep(0.3)
+                continue
             elapsed = time.monotonic() - t0
             now = time.monotonic()
 
-            if elapsed > 2.0:
+            if elapsed > 2.0 and not process_mode:
                 # 设备休眠/切换（比如锁屏、远程桌面断线）会导致采集停住
                 print(f"\n[警告] 采集停顿了 {elapsed:.1f}s，正在重开设备 ...", flush=True)
                 try:
@@ -339,9 +352,12 @@ def main(argv=None):
             elif (now - last_sound > 10.0) and not warned_silent:
                 warned_silent = True
                 print("\n" + "!" * 62)
-                print("[提示] 已经 10 秒没收到任何声音，可能是采集设备选错了。")
-                print("       用  AudioTrigger.exe --list-devices  看设备列表，")
-                print("       再把设备名的一部分填进 config.json 的 capture.device")
+                if process_mode:
+                    print(f"[提示] {src.name} 已静音 10 秒，请确认 PID 和程序是否在播放声音。")
+                else:
+                    print("[提示] 已经 10 秒没收到任何声音，可能是采集设备选错了。")
+                    print("       用  AudioTrigger.exe --list-devices  看设备列表，")
+                    print("       再把设备名的一部分填进 config.json 的 capture.device")
                 print("!" * 62)
 
             # 每秒刷一次状态，让人一眼看出程序还活着
@@ -354,7 +370,8 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("\n[退出] 手动停止")
     finally:
-        src.close()
+        # 关闭进程回环可能需要等待，避免此时执行仍在排队的收杆或补点。
+        stopped.set()
     return 0
 
 

@@ -14,7 +14,7 @@
 
 | | |
 |---|---|
-| 👂 **听** | 用 Windows 官方的 WASAPI 回环，抓"电脑正在播放的声音"（不需要麦克风，不录人声） |
+| 👂 **听** | 用 Windows 的 WASAPI 回环采集声音，默认监听输出设备，也可以只听 VRChat 所在的进程及其子进程。无需麦克风 |
 | 🧠 **认** | 把声音切成频谱，和你提供的目标音效做相似度比对，认出"鱼上钩了" |
 | 🖱️ **点** | 发一次系统级鼠标点击收竿，等一小会儿，再点一次把竿抛回去 |
 
@@ -89,17 +89,33 @@ PokoPoko Farm 的钓鱼流程是：
 
 > 不方便全关的话，至少把 BGM 调小，效果也差不多。
 
-### ⚠️ 只能采集整机音频，不建议一边放歌一边用
+### 🎧 只听 VRChat 或指定窗口
 
-程序目前用的是**设备级回环采集**：整台电脑正在播放的声音都会被收进来，
-它没办法只挑 VRChat 一个进程的声音。
+默认会听到同一输出设备上的所有应用。想一边放歌一边玩，可以开启**进程回环**，把独立播放器、浏览器等其他进程的声音排除在外。
 
-所以如果你同时放歌、看视频、开语音通话，这些声音会和游戏音效混在一起被分析，
-**监听误差会明显变大**——误触发变多，或者真上钩了反而没认出来。
+需要 [Windows 内部版本 20348 或更高](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/)。请用本版源码（64 位 Python 3.11 或更高）或重新打包的程序，旧版 exe 不支持这些参数。
 
-> 只监听 VRChat 单进程的方案（Windows 的 Process Loopback）尝试过，
-> 但在这套环境里无法稳定工作，已经回退，所以现在只有整机采集。
-> 想要更稳，请尽量只开游戏声音，参考上一节的「只开音效」。
+先打开游戏，在项目目录运行下面的命令。首次从源码运行可用 `.\测试模式.bat --process VRChat.exe` 自动安装依赖。测试模式只显示命中，不点击鼠标。
+
+```powershell
+python audiotrigger.py --test --process VRChat.exe
+```
+
+可以在游戏里触发一次目标音效，再只用其他播放器放同一段声音，检查是否只有游戏触发了命中。确认后去掉 `--test` 即可正式监听，也可用 `.\启动监听.bat --process VRChat.exe`。直接双击批处理会读取配置文件，不会记住上一次的命令行参数。
+
+想指定其他窗口，先列出窗口标题和进程 ID（PID），再任选一种方式启动。
+
+```powershell
+python audiotrigger.py --list-windows
+python audiotrigger.py --test --window "完整窗口标题"
+python audiotrigger.py --test --pid 1234
+```
+
+窗口标题按完整名称匹配，忽略大小写。程序启动时绑定窗口所属进程及其子进程。同一进程树内的多个窗口、浏览器标签页，或游戏内的音乐、语音和音效仍会混在一起。
+
+找不到目标、匹配到多个进程或目标进程退出时，程序会停止监听，不会自动切到设备采集。多个同名进程可用 `--pid` 指定，游戏重启后需重新启动监听并核对 PID。
+
+要让双击启动也只听 VRChat，按下方 `capture` 配置保存进程名。临时切回默认输出设备可用 `--device auto`。
 
 ### ⚠️ 当前限制：VRChat 必须在前台
 
@@ -234,9 +250,11 @@ AudioTrigger.exe --simulate-hit
 
 双击 **`诊断.bat`**，它会检查三件事，结果同时显示并写进 `诊断日志.txt`：
 
-1. 哪个音频设备真的在出声
+1. 目标进程是否有声（设备模式下逐个检查回环设备）
 2. 能不能匹配上模板（打印实时相似度）
 3. 鼠标点击通道通不通
+
+只想检查游戏音频时，运行 `python audiotrigger.py --doctor --test --process VRChat.exe`，会跳过鼠标点击。
 
 ---
 
@@ -246,11 +264,11 @@ AudioTrigger.exe --simulate-hit
 
 | 步骤 | 做什么 |
 |---|---|
-| 1️⃣ | 安装 **Python 3.9 ~ 3.12**，安装时**务必勾选** `Add python.exe to PATH` |
+| 1️⃣ | 建议安装 **64 位 Python 3.11 或更高**，仅使用设备回环也可用 Python 3.9、3.10。安装时勾选 `Add python.exe to PATH` |
 | 2️⃣ | 下载本仓库（`Code` → `Download ZIP`）并解压 |
 | 3️⃣ | 双击 **`启动监听.bat`** |
 
-第一次运行会**自动安装依赖**（`numpy` + `pyaudiowpatch`，约 30 秒，需要联网），
+第一次运行会**自动安装依赖**（`numpy`、`pyaudiowpatch`，Python 3.11 及以上还会安装 `capture-system-or-process-audio`，需要联网），
 装到本地的 `lib/` 文件夹，不会污染系统 Python。之后每次启动都是秒开。
 
 也可以纯命令行：
@@ -289,7 +307,7 @@ pip install pyinstaller
 一行搞定（cmd 和 PowerShell 都适用，别手抄折行）：
 
 ```
-pyinstaller --noconfirm --clean --onedir --console --name AudioTrigger --paths . --paths lib --hidden-import pyaudiowpatch --hidden-import numpy --hidden-import doctor --hidden-import atlib audiotrigger.py
+pyinstaller --noconfirm --clean --onedir --console --name AudioTrigger --paths . --paths lib --hidden-import pyaudiowpatch --hidden-import capture_system_or_process_audio --hidden-import numpy --hidden-import doctor --hidden-import atlib audiotrigger.py
 ```
 
 > 如果你是从仓库根目录跑的，`--paths .` 和 `--paths lib` 里的 `lib` 是自动安装依赖时生成的目录；
@@ -355,8 +373,25 @@ Compress-Archive -Path "dist\AudioTrigger" -DestinationPath "VRChat-AudioTrigger
 
 ### `capture` — 采集部分
 
+要固定监听 VRChat，在 `config.json` 的 `capture` 对象里加一行 `"process": "VRChat.exe",`，放在 `"block_ms"` 前面。下面只展示这一部分，请保留其他配置。
+
+```json
+{
+  "capture": {
+    "device": "auto",
+    "process": "VRChat.exe",
+    "block_ms": 20
+  }
+}
+```
+
+进程模式下 `process`、`window`、`pid` 只填一项，`device` 会被忽略。删除进程选择项即可恢复设备模式。命令行可用 `--process`、`--window`、`--pid` 或 `--device` 之一临时覆盖配置。录制模板时，`record_template.py` 也支持这四个参数。
+
 | 参数 | 默认 | 说明 |
 |---|---|---|
+| `process` | 未设置 | 程序名，例如 `"VRChat.exe"`。适合长期使用 |
+| `window` | 未设置 | 完整窗口标题，忽略大小写。用 `--list-windows` 查看 |
+| `pid` | 未设置 | 进程 ID，例如 `1234`。应用重启后可能变化 |
 | `device` | `"auto"` | 采集哪个输出设备的回环。`auto` = 系统默认设备。如果你的游戏走的是耳机/独立声卡，填设备名的一部分即可（用 `--list-devices` 查） |
 | `block_ms` | `20` | 每次读取的音频块长度（毫秒）。越小延迟越低、CPU 越高，一般不用动 |
 
@@ -434,8 +469,8 @@ Compress-Archive -Path "dist\AudioTrigger" -DestinationPath "VRChat-AudioTrigger
 │  游戏 / 播放器  正在播放的声音                              │
 └────────────────────────┬─────────────────────────────────┘
                          │
-                 WASAPI Loopback（系统回环）
-                         │  ← 不需要麦克风，不录人声
+                 WASAPI 回环（设备或进程）
+                         │  ← 不需要麦克风
                          ▼
 ┌──────────────────────────────────────────────────────────┐
 │  每 20ms 读一块 → 每 5ms 切一帧                            │
@@ -501,7 +536,7 @@ Windows 会丢弃这种跨权限的模拟点击，但 `SendInput` 仍然返回�
 
 先跑 `诊断.bat`，它会自动检查三件事并写进 `诊断日志.txt`：
 
-1. 哪个音频设备真的在出声
+1. 目标进程是否有声（设备模式下逐个检查回环设备）
 2. 能不能匹配上模板（打印实时相似度）
 3. 鼠标点击通道通不通
 </details>
@@ -509,9 +544,8 @@ Windows 会丢弃这种跨权限的模拟点击，但 `SendInput` 仍然返回�
 <details>
 <summary><b>状态行里音量一直是 -120 dB</b></summary>
 
-说明程序根本没收到任何声音。最常见的原因是：游戏的声音输出到了别的设备
-（比如耳机），而程序在听默认设备。用 `--list-devices` 查一下，把
-`capture.device` 改成对应设备名的一部分。
+- **进程模式**先确认游戏正在出声，用 `--list-windows` 核对 PID。启动器和实际播放声音的游戏可能属于不同进程。
+- **设备模式**检查游戏是否输出到了其他设备（比如耳机）。用 `--list-devices` 查一下，把 `capture.device` 改成对应设备名的一部分。
 </details>
 
 <details>
@@ -553,8 +587,8 @@ Windows 会丢弃这种跨权限的模拟点击，但 `SendInput` 仍然返回�
 
 这个项目站在这些肩膀上：
 
-- **[PortAudio](https://www.portaudio.com/)** — 跨平台音频 I/O 库，回环采集的底层
-- **[PyAudioWPatch](https://github.com/s0d3s/PyAudioWPatch)** — PyAudio 的 Windows 分支，补上了 WASAPI Loopback 支持，是整个方案的关键
+- **[capture-system-or-process-audio](https://pypi.org/project/capture-system-or-process-audio/)** — 通过 WASAPI 监听指定进程及其子进程
+- **[PortAudio](https://www.portaudio.com/)** 和 **[PyAudioWPatch](https://github.com/s0d3s/PyAudioWPatch)** — 提供设备回环采集
 - **[NumPy](https://numpy.org/)** — 频谱计算和模板匹配全靠它
 - **[PyInstaller](https://pyinstaller.org/)** — 免安装 exe 的打包
 - **[Librosa](https://librosa.org/)** — 梅尔滤波器组的实现参考了它的思路（虽然这里是手写的）

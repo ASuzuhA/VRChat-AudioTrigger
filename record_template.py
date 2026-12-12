@@ -3,7 +3,7 @@
 """
 record_template.py —— 录制“目标声音”模板
 
-流程：运行后去目标软件里把那个声音放一遍，程序从系统回环里录下来并自动裁剪。
+流程：运行后去目标软件里把那个声音放一遍，程序从配置的音源录下来并自动裁剪。
 
   python record_template.py --seconds 12 --out templates/target.wav
   python record_template.py --trim templates/target.wav --out templates/target_trim.wav
@@ -15,19 +15,20 @@ import argparse
 import os
 import sys
 import time
-
-import numpy as np
+from contextlib import closing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import atlib
+import capture
+import numpy as np
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="录制/裁剪音频模板")
     ap.add_argument("--seconds", type=float, default=12.0, help="录音时长")
     ap.add_argument("--out", default=os.path.join(HERE, "templates", "target.wav"))
-    ap.add_argument("--device", default="auto")
+    capture.add_source_arguments(ap)
     ap.add_argument("--trim", default=None, help="不录音，直接裁剪一个已有 wav")
     ap.add_argument("--no-trim", action="store_true", help="保存原始录音，不裁剪")
     ap.add_argument("--play", default=None, help="播放一个 wav（验证用）")
@@ -48,12 +49,22 @@ def main(argv=None):
         print(f"已保存 -> {args.out}")
         return 0
 
-    src = atlib.LoopbackSource(device=args.device).open()
-    print(f"[采集] {src.name} | {src.rate} Hz")
+    try:
+        src = capture.make_source(capture.load_config().get("capture", {}), args)
+        with closing(src):
+            return record(src, args)
+    except (OSError, ValueError, EOFError, RuntimeError, ImportError) as e:
+        print(f"[错误] 录制失败: {e}")
+        return 2
+
+
+def record(src, args):
     print(f"现在去目标软件里把目标声音放一遍，录制 {args.seconds:.0f} 秒...")
     for i in range(3, 0, -1):
         print(f"  {i}...", end="\r", flush=True)
         time.sleep(1)
+    src.open()
+    print(f"[采集] {src.name} | {src.rate} Hz")
     print("  开始录音！", " " * 10)
 
     chunks = []
@@ -62,12 +73,13 @@ def main(argv=None):
     bar = " .:-=+*#%@"
     while time.time() - t0 < args.seconds:
         x = src.read()
+        if not x.size:
+            continue
         chunks.append(x)
         peak = max(peak, float(np.abs(x).max()))
         lvl = int(min(1.0, peak) * 9)
         left = args.seconds - (time.time() - t0)
         print(f"  剩余 {left:4.1f}s  电平 [{bar[lvl]}]", end="\r", flush=True)
-    src.close()
 
     audio = np.concatenate(chunks) if chunks else np.zeros(0, np.float32)
     sr = src.rate
@@ -75,7 +87,7 @@ def main(argv=None):
     print(f"录制完成: {len(audio)/sr:.2f}s, 峰值 {peak:.3f}")
 
     if peak < 0.002:
-        print("!! 几乎没录到声音：确认声音确实在播放、设备选对了（--device 指定播放设备对应的回环）")
+        print(f"!! 几乎没录到声音，请确认 {src.name} 正在播放目标音效")
 
     if not args.no_trim:
         audio = atlib.trim_silence(audio, sr)

@@ -1,2 +1,3 @@
 numpy>=1.24
 pyaudiowpatch>=0.2.12.6
+capture-system-or-process-audio==1.4.1; python_version >= "3.11" and platform_system == "Windows" and platform_machine != "x86"
