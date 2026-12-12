@@ -7,6 +7,7 @@ import sys
 
 import atlib
 import numpy as np
+from i18n import tr
 
 
 def load_config(path=os.path.join(atlib.HERE, "config.json")):
@@ -16,28 +17,35 @@ def load_config(path=os.path.join(atlib.HERE, "config.json")):
 
 def add_source_arguments(parser):
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--device", help="按设备采集混音（auto 为默认输出设备）")
-    group.add_argument("--process", help="仅采集指定进程及其子进程，例如 VRChat.exe")
-    group.add_argument("--window", help="按完整窗口标题选取所属进程及其子进程")
-    group.add_argument("--pid", type=int, help="按进程 ID 选取进程及其子进程")
+    group.add_argument("--device", help=tr("按设备采集混音（auto 为默认输出设备）",
+                                           "Capture a device mix (auto uses the default output)"))
+    group.add_argument("--process", help=tr("仅采集指定进程及其子进程，例如 VRChat.exe",
+                                            "Capture only this process and its children, e.g. VRChat.exe"))
+    group.add_argument("--window", help=tr("按完整窗口标题选取所属进程及其子进程",
+                                           "Select a process and its children by exact window title"))
+    group.add_argument("--pid", type=int, help=tr("按进程 ID 选取进程及其子进程",
+                                                  "Select a process and its children by process ID"))
 
 
 def _resolve_pid(key, value):
     if key == "pid":
         if type(value) is not int or not 0 < value <= 0xFFFFFFFF:
-            raise ValueError("pid 必须是有效的正整数")
+            raise ValueError(tr("pid 必须是有效的正整数", "The process ID must be a positive 32-bit integer."))
         return value
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{key} 需要非空名称")
+        raise ValueError(tr(f"{key} 需要非空名称", f"{key} requires a nonempty name."))
     if key == "window":
         pids = {pid for _, pid, title in atlib.list_windows()
                 if title.casefold() == value.casefold()}
     else:
         pids = set(atlib.find_pids_by_name(value))
     if not pids:
-        raise ValueError(f"找不到 {value!r}，请先启动目标程序，用 --list-windows 确认窗口或 PID")
+        raise ValueError(tr(f"找不到 {value!r}，请先启动目标程序，用 --list-windows 确认窗口或 PID",
+                            f"Cannot find {value!r}. Start the app and check the title or PID with --list-windows."))
     if len(pids) > 1:
-        raise ValueError(f"{value!r} 匹配了多个进程 {sorted(pids)}，请用 --pid 指定一个")
+        matches = sorted(pids)
+        raise ValueError(tr(f"{value!r} 匹配了多个进程 {matches}，请用 --pid 指定一个",
+                            f"{value!r} matches multiple processes {matches}. Select one with --pid."))
     return pids.pop()
 
 
@@ -53,7 +61,8 @@ def make_source(config, args=None):
     if not selected:
         return atlib.LoopbackSource(device, block_ms)
     if len(selected) != 1:
-        raise ValueError("capture 中的 process、window、pid 只能指定一个")
+        raise ValueError(tr("capture 中的 process、window、pid 只能指定一个",
+                            "Set only one of process, window or pid in capture."))
     key, value = selected[0]
     pid = _resolve_pid(key, value)
     return ProcessLoopbackSource(pid, block_ms)
@@ -66,7 +75,7 @@ class ProcessLoopbackSource:
 
     def __init__(self, pid, block_ms):
         self.pid = pid
-        self.name = f"进程 PID {pid} 及其子进程"
+        self.name = tr(f"进程 PID {pid} 及其子进程", f"PID {pid} and its child processes")
         self.block_ms = block_ms
         self.block = max(1, self.rate * block_ms // 1000)
         self.stream = None
@@ -74,11 +83,14 @@ class ProcessLoopbackSource:
 
     def open(self):
         if sys.getwindowsversion().build < 20348:
-            raise RuntimeError("进程回环需要 Windows 内部版本 20348 或更高")
+            raise RuntimeError(tr("进程回环需要 Windows 内部版本 20348 或更高",
+                                  "Process loopback requires Windows build 20348 or later."))
         try:
             import capture_system_or_process_audio as cspa
         except ImportError as e:
-            raise RuntimeError("进程回环需要 64 位 Python 3.11+，请用新版 requirements.txt 安装依赖") from e
+            raise RuntimeError(tr("进程回环需要 64 位 Python 3.11+，请用新版 requirements.txt 安装依赖",
+                                  "Process loopback requires 64-bit Python 3.11 or later. "
+                                  "Install the dependencies from the latest requirements.txt.")) from e
         target = cspa.process(self.pid, scope="tree", on_root_exit="stop")
         fmt = cspa.OutputConverter(rate=self.rate, channels=self.channels, sample_format="f32")
         self.stream = cspa.capture(target, output_converter=fmt, silence_on_idle=True,
@@ -91,9 +103,10 @@ class ProcessLoopbackSource:
         while len(self._pending) < size:
             result = self.stream.read(frames=480, timeout_ms=250)
             if result.reason.value == "eof":
-                raise EOFError(f"目标进程 PID {self.pid} 已退出")
+                raise EOFError(tr(f"目标进程 PID {self.pid} 已退出", f"Target process PID {self.pid} exited"))
             if result.failure or result.reason.value in ("failure", "cancelled"):
-                raise RuntimeError(f"进程回环中断: {result.failure or result.reason.value}")
+                reason = result.failure or result.reason.value
+                raise RuntimeError(tr(f"进程回环中断: {reason}", f"Process loopback interrupted: {reason}"))
             for block in result.blocks:
                 self._pending.extend(memoryview(block).cast("B"))
             if not result.frames:

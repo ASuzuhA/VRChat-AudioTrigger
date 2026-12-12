@@ -31,6 +31,7 @@ if os.path.isdir(_LIB) and _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 
 import numpy as np
+from i18n import tr
 
 
 # ----------------------------------------------------------------------------
@@ -56,7 +57,8 @@ def read_wav(path: str):
     elif sw == 4:
         x = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
     else:
-        raise ValueError(f"不支持的 wav 位深: {sw * 8} bit")
+        raise ValueError(tr(f"不支持的 WAV 位深: {sw * 8} bit",
+                            f"Unsupported WAV bit depth: {sw * 8} bits"))
 
     if nch > 1:
         x = x.reshape(-1, nch).mean(axis=1)
@@ -296,7 +298,8 @@ class LoopbackSource:
         if self.device in (None, "", "auto"):
             d = p.get_default_wasapi_loopback()
             if d is None:
-                raise RuntimeError("找不到默认回环设备，请用 --list-devices 看看")
+                raise RuntimeError(tr("找不到默认回环设备，请用 --list-devices 查看设备",
+                                      "No default loopback device found. Run --list-devices to see available devices."))
             return d
         s = str(self.device)
         if s.isdigit():
@@ -308,7 +311,8 @@ class LoopbackSource:
             if low in str(d["name"]).lower():
                 cands.append(d)
         if not cands:
-            raise RuntimeError(f"没有名字包含 {self.device!r} 的音频设备")
+            raise RuntimeError(tr(f"没有名字包含 {self.device!r} 的音频设备",
+                                  f"No audio device name contains {self.device!r}."))
         # 优先回环设备、能输入的
         cands.sort(key=lambda d: (not d.get("isLoopbackDevice"), -d["maxInputChannels"]))
         return cands[0]
@@ -321,7 +325,8 @@ class LoopbackSource:
         self.rate = int(d["defaultSampleRate"])
         ch = int(d["maxInputChannels"])
         if ch <= 0:
-            raise RuntimeError(f"设备 {d['name']} 没有输入通道，不是回环设备")
+            raise RuntimeError(tr(f"设备 {d['name']} 没有输入通道，请选择回环设备",
+                                  f"{d['name']} has no input channels. Choose a loopback device."))
         self.channels = min(ch, 2)
         self.block = max(256, int(self.rate * self.block_ms / 1000.0))
         self.stream = self.pa.open(
@@ -517,7 +522,8 @@ def send_click_at(x: int, y: int, down_flag: int, up_flag: int) -> bool:
 def action_mode(cfg):
     mode = str(cfg.get("mode", "current")).strip().lower()
     if mode not in ("current", "fixed", "pos", "point", "osc"):
-        raise ValueError(f"未知的 action.mode {mode!r}，可选 current、fixed 或 osc")
+        raise ValueError(tr(f"未知的 action.mode {mode!r}，可选 current、fixed 或 osc",
+                            f"Unknown action.mode {mode!r}. Choose current, fixed or osc."))
     return mode
 
 
@@ -531,7 +537,8 @@ class OscUseRight:
     def __init__(self, cfg):
         port = cfg.get("osc_port", 9000)
         if type(port) is not int or not 1 <= port <= 65535:
-            raise ValueError("action.osc_port 应为 1 到 65535 之间的整数")
+            raise ValueError(tr("action.osc_port 应为 1 到 65535 之间的整数",
+                                "action.osc_port must be an integer from 1 to 65535."))
         self.address = ("127.0.0.1", port)
         self.count = max(1, int(cfg.get("count", 1)))
         self.gap = max(0.0, float(cfg.get("interval_ms", 60)) / 1000.0)
@@ -574,7 +581,7 @@ class Clicker:
         self.gap = float(self.cfg.get("interval_ms", 60)) / 1000.0
         self.mode = action_mode(self.cfg)
         if self.mode == "osc":
-            raise ValueError("OSC 模式不能使用鼠标点击")
+            raise ValueError(tr("OSC 模式不能使用鼠标点击", "Mouse clicks are disabled in OSC mode."))
         self.x = int(self.cfg.get("x", 0))
         self.y = int(self.cfg.get("y", 0))
         self.focus = str(self.cfg.get("focus_window", "") or "")

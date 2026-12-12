@@ -1,40 +1,32 @@
 @echo off
-rem === ±ª∆‰À˚ bat µ˜”√£∫ºÏ≤È Python ∫Õ“¿¿µ ===
+rem Source launches only. Return the interpreter path and language to _launch.bat.
 set "PYEXE="
 where python >nul 2>&1 && set "PYEXE=python"
-if not defined PYEXE if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" set "PYEXE=%LOCALAPPDATA%\Programs\Python\Python311\python.exe"
-if not defined PYEXE if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PYEXE=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+for %%V in (311 312 313 314 315) do if not defined PYEXE if exist "%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe" set "PYEXE=%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe"
 
-if not defined PYEXE (
-  echo.
-  echo [¥ÌŒÛ] √ª”–ºÏ≤‚µΩ Python°£
-  echo «Îœ»∞≤◊∞ 64 Œª Python 3.11 ªÚ∏¸∏ﬂ∞Ê±æ£¨∞≤◊∞ ±ŒÒ±ÿπ¥—° "Add python.exe to PATH"
-  echo œ¬‘ÿµÿ÷∑: https://www.python.org/downloads/
-  echo.
-  exit /b 1
-)
+if not defined PYEXE exit /b 2
 
+"%PYEXE%" -S -c "import i18n; raise SystemExit(42 if i18n.IS_CHINESE else 0)" 2>nul
+rem The Windows Store alias can appear in PATH even without a Python installation.
+if "%ERRORLEVEL%"=="9009" exit /b 2
+if "%ERRORLEVEL%"=="42" set "AT_LANG=zh"
 if exist "lib\numpy" if exist "lib\pyaudiowpatch" (
   if exist "lib\capture_system_or_process_audio" exit /b 0
-  rem æ…∞Ê±æ Python ∫Õ 32 Œª Python ÷ª÷ß≥÷…Ë±∏ªÿª∑°£
+  rem Python before 3.11 or 32-bit Python supports device loopback only.
   "%PYEXE%" -c "import sys; sys.exit(0 if sys.version_info < (3, 11) or sys.maxsize <= 2**32 else 1)"
   if not errorlevel 1 exit /b 0
 )
 
-echo.
-echo ’˝‘⁄∞≤◊∞»±…Ÿµƒ“¿¿µ£®‘º 30 √Î£¨–Ë“™¡™Õ¯£©...
-echo.
+if "%AT_LANG%"=="zh" (echo Ê≠£Âú®ÂÆâË£ÖÁº∫Â∞ëÁöÑ‰æùËµñÔºåÈúÄË¶ÅËÅîÁΩë...) else (echo Installing missing dependencies. Internet access is required...)
 "%PYEXE%" -m pip install --disable-pip-version-check --no-input --target lib -r requirements.txt
 if errorlevel 1 (
-  echo.
-  echo [¥ÌŒÛ] “¿¿µ∞≤◊∞ ß∞‹£¨«ÎºÏ≤ÈÕ¯¬Á∫Û÷ÿ ‘°£
-  echo “≤ø…“‘ ÷∂Ø÷¥––:  %PYEXE% -m pip install --target lib -r requirements.txt
-  echo.
+  if "%AT_LANG%"=="zh" (echo [ÈîôËØØ] ‰æùËµñÂÆâË£ÖÂ§±Ë¥•„ÄÇËØ∑Ê£ÄÊü•ÁΩëÁªúÂêéÈáçËØïÔºåÊàñÊâãÂä®ËøêË°å‰ª•‰∏ãÂëΩ‰ª§„ÄÇ) else (echo [Error] Installation failed. Check your connection or run this command manually.)
+  echo "%PYEXE%" -m pip install --target lib -r requirements.txt
   exit /b 1
 )
 if not exist "lib\pyaudiowpatch" (
-  echo [¥ÌŒÛ] “¿¿µ◊∞ÕÍµ´ƒø¬º≤ª∂‘£¨«Î…æµÙ lib Œƒº˛º–÷ÿ ‘°£
+  if "%AT_LANG%"=="zh" (echo [ÈîôËØØ] Âú® lib ‰∏≠Êâæ‰∏çÂà∞ pyaudiowpatchÔºåËØ∑Ê£ÄÊü•ÂÆâË£ÖÁªìÊûú„ÄÇ) else (echo [Error] pyaudiowpatch is missing from lib. Check the installation.)
   exit /b 1
 )
-echo “¿¿µ∞≤◊∞ÕÍ≥…°£
+if "%AT_LANG%"=="zh" (echo ‰æùËµñÂÆâË£ÖÂÆåÊàê„ÄÇ) else (echo Dependencies installed.)
 exit /b 0

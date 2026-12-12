@@ -1,0 +1,2 @@
+# Preserve CRLF in GitHub source ZIPs. cmd.exe can misparse UTF-8 batches with LF.
+*.bat -text whitespace=cr-at-eol
