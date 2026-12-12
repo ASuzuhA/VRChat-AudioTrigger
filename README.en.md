@@ -16,7 +16,7 @@ AudioTrigger uses Windows WASAPI loopback to listen to playback audio. No microp
 
 ### Choose a version
 
-- **Windows download.** Get a ZIP from [Releases](https://github.com/Akiyy-dev/VRChat-AudioTrigger/releases) and extract the entire folder. Keep `AudioTrigger.exe`, `_internal`, `config.json` and `templates` together. A packaged build does not require Python. Older releases may lack process capture, OSC or English messages.
+- **Windows download.** Get a ZIP from [Releases](../../releases) and extract the entire folder. Keep `AudioTrigger.exe`, `_internal`, `config.json` and `templates` together. A packaged build does not require Python. Older releases may lack process capture, OSC or English messages.
 - **Source checkout.** Follow [Run from source](#run-from-source) to install the dependencies. Use `python audiotrigger.py` in place of `.\AudioTrigger.exe` in the examples below.
 
 If your download includes launchers, use the one that matches what you want to do.
