@@ -16,9 +16,9 @@
 |---|---|
 | 👂 **听** | 用 Windows 的 WASAPI 回环采集声音，默认监听输出设备，也可以只听 VRChat 所在的进程及其子进程。无需麦克风 |
 | 🧠 **认** | 把声音切成频谱，和你提供的目标音效做相似度比对，认出"鱼上钩了" |
-| 🖱️ **点** | 发一次系统级鼠标点击收竿，等一小会儿，再点一次把竿抛回去 |
+| 🖱️ **操作** | 收竿后稍等片刻再抛竿。默认使用系统鼠标，也可试用本机 OSC 输入 |
 
-全程**不注入 DLL、不读游戏内存、不改游戏文件、不联网**——在游戏看来，就是一次普通的鼠标点击。
+不注入 DLL、不读游戏内存、不改游戏文件。OSC 模式只向本机发送右手使用指令。
 
 ---
 
@@ -66,7 +66,7 @@ PokoPoko Farm 的钓鱼流程是：
 > 程序认的是"上钩音效"，提前开也没关系，只是那会儿它还没东西可听。
 > 先抛竿、再打开，状态最干净。
 
-### ⚠️ 必须以管理员身份运行
+### ⚠️ 鼠标模式的权限
 
 这一条很容易踩坑，单独说明：
 
@@ -117,13 +117,22 @@ python audiotrigger.py --test --pid 1234
 
 要让双击启动也只听 VRChat，按下方 `capture` 配置保存进程名。临时切回默认输出设备可用 `--device auto`。
 
-### ⚠️ 当前限制：VRChat 必须在前台
+### 后台操作鱼竿（实验性 OSC 模式）
 
-程序发的是**系统级鼠标点击**，点的是"最前面的那个窗口"。
+默认的鼠标模式要求 VRChat 保持前台，否则可能点到别的程序。`--process VRChat.exe` 只选择音源，单独使用时仍会点鼠标。
 
-一旦切去浏览器、聊天软件，点击就会落到那些窗口上，游戏那边收不到——鱼就跑了。
+可加 `--osc` 改用 [VRChat 的 OSC 输入接口](https://docs.vrchat.com/docs/osc-as-input-controller)。它直接发送右手使用动作 `/input/UseRight`，不会移动鼠标、抢焦点或在失败后改用系统点击。官方文档仍标注该动作仅限 VR，桌面模式的实际支持取决于客户端和世界，请先做下面的对照测试。
 
-**所以使用期间，请让 VRChat 保持在前台，不要被其他窗口遮挡。**
+1. 在 VRChat 动作菜单里[打开 OSC](https://docs.vrchat.com/docs/osc-overview)（OSC → Enabled）。拿好鱼竿、对准水面，关闭快捷菜单、主菜单和聊天输入框。[这些界面会影响世界接收输入](https://creators.vrchat.com/worlds/udon/input-events/#input-detection-in-vrchat-menus)。
+2. 运行 `python audiotrigger.py --osc-once`，在 3 秒内切回游戏，观察能否抛竿。该命令只发一次按下和松开，随后退出，不采集音频或补抛。
+3. 恢复相同的持竿状态，再运行一次相同命令。这次让终端保持前台，游戏保持可见，观察是否仍能抛竿。若只有前台有效，这台客户端当前无法用该方法后台操作。日志中的“已发送”仅表示数据已发出。
+4. 两次都成功后，在游戏里手动抛竿，再运行以下命令，只监听 VRChat 并用 OSC 收竿、补抛。按 Ctrl+C 停止。
+
+```powershell
+python audiotrigger.py --process VRChat.exe --osc
+```
+
+想让双击启动也使用此组合，可给 `capture` 加上 `"process": "VRChat.exe"`，把 `action.mode` 改成 `"osc"`。OSC 模式无需为鼠标操作提升权限。只用 `--test` 做识别测试时不会发送任何输入。OSC 模式下诊断会跳过鼠标测试。
 
 ### 确认它在工作
 
@@ -332,7 +341,7 @@ AudioTrigger\
 |---|---|
 | `config.json` | 参数配置 |
 | `templates\diaoyu.wav` | 模板音效 |
-| `以管理员运行.bat` | 必需，普通权限点击进不了游戏 |
+| `以管理员运行.bat` | 鼠标模式下游戏以管理员身份运行时使用 |
 | `启动监听.bat` / `测试模式.bat` / `诊断.bat` | 可选 |
 
 然后整个文件夹压缩成 zip（**要带顶层文件夹**，别把文件散着压）：
@@ -363,7 +372,7 @@ Compress-Archive -Path "dist\AudioTrigger" -DestinationPath "VRChat-AudioTrigger
 | 报 `ModuleNotFoundError: atlib` | 忘了加 `--hidden-import atlib` |
 | 报 `ModuleNotFoundError: doctor` | 忘了加 `--hidden-import doctor` |
 | 点 `诊断.bat` 没反应 | `doctor.py` 没被打进去，同上 |
-| 用户点了没反应 | 没用管理员权限启动，见「必须以管理员身份运行」 |
+| 用户点了没反应 | 鼠标模式检查权限和前台窗口，OSC 模式先做单次对照测试 |
 | 杀软报毒 | PyInstaller 打包的通病，属于误报，可以用源码运行 |
 
 ---
@@ -411,11 +420,12 @@ Compress-Archive -Path "dist\AudioTrigger" -DestinationPath "VRChat-AudioTrigger
 | `button` | `"left"` | 点哪个键：`left` / `right` / `middle` |
 | `count` | `1` | 命中后点几下（收竿那一下） |
 | `interval_ms` | `60` | 多次点击之间的间隔 |
-| `mode` | `"current"` | **VRChat 必须用 `current`**：只按一下，不移动光标 |
+| `mode` | `"current"` | `current` 在当前光标处点击，`osc` 通过本机 OSC 发送右手使用动作 |
+| `osc_port` | `9000` | VRChat 的 OSC 接收端口，默认发往 `127.0.0.1:9000` |
 | `x` / `y` | `0` | 仅当 `mode` 为 `fixed` 时生效，点固定屏幕坐标 |
 | `focus_window` | `""` | 可选，点击前先把标题包含这个字符串的窗口切到前台 |
 
-> ⚠️ **VRChat 用户请务必保持 `mode: "current"`**
+> OSC 模式忽略鼠标键、坐标和 `focus_window`，每次按下约 150 ms 后松开。鼠标模式建议使用 `current`。
 > VRChat 会锁定鼠标，光标一移动就等于转动视角。`fixed` 模式会先把光标移过去，
 > 镜头直接被甩飞，鱼就跑了。
 
@@ -484,11 +494,11 @@ Compress-Archive -Path "dist\AudioTrigger" -DestinationPath "VRChat-AudioTrigger
 │  连续 2 帧 > 0.68  →  判定"就是它"                         │
 └────────────────────────┬─────────────────────────────────┘
                          │
-              SendInput 点击收竿
+              SendInput 或 OSC 收竿
                          │
                 等待 delay_ms（默认 2.0s）
                          │
-              SendInput 补点抛竿  →  回到开头
+              SendInput 或 OSC 抛竿  →  回到开头
 ```
 
 几个设计上的取舍：
@@ -567,11 +577,7 @@ Windows 会丢弃这种跨权限的模拟点击，但 `SendInput` 仍然返回�
 <details>
 <summary><b>会不会被反作弊判定成外挂？</b></summary>
 
-不会。它只做两件事：**读取系统的音频输出**、**调用 Windows 的 `SendInput` 模拟一次鼠标点击**。
-不注入、不读内存、不改游戏文件。实测在 VRChat 里可以正常生效。
-
-不过要清楚：**技术上不算外挂，不代表规则上允许**。VRChat 的服务条款禁止自动化脚本，
-建议只在自己的房间玩，别在公开房间挂机。
+无法保证账号安全。即使使用官方 OSC 输入接口，自动化操作也可能违反 [VRChat 服务条款](https://hello.vrchat.com/legal)或世界规则，请先确认允许的使用方式。
 </details>
 
 <details>

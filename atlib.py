@@ -6,7 +6,7 @@ atlib.py —— 声音触发器的核心库
 功能：
   1. WASAPI 设备回环和窗口枚举（进程回环见 capture.py）
   2. 对数梅尔频谱 + 余弦相似度的音频模板匹配（对音量大小不敏感）
-  3. SendInput 虚拟鼠标点击 / 后台窗口消息点击
+  3. SendInput 虚拟鼠标点击 / VRChat 本机 OSC 输入
 
 """
 from __future__ import annotations
@@ -14,7 +14,10 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import socket
+import struct
 import sys
+import threading
 import time
 import wave
 from ctypes import wintypes
@@ -511,6 +514,52 @@ def send_click_at(x: int, y: int, down_flag: int, up_flag: int) -> bool:
     return user32.SendInput(3, arr, ctypes.sizeof(INPUT)) == 3
 
 
+def action_mode(cfg):
+    mode = str(cfg.get("mode", "current")).strip().lower()
+    if mode not in ("current", "fixed", "pos", "point", "osc"):
+        raise ValueError(f"未知的 action.mode {mode!r}，可选 current、fixed 或 osc")
+    return mode
+
+
+class OscUseRight:
+    """VRChat 右手使用动作。仅发往本机，没有鼠标或切换焦点的后备路径。"""
+
+    # OSC 地址和类型标签都是以 NUL 结尾的 4 字节对齐字符串，参数是大端 int32。
+    DOWN = struct.pack(">16s4si", b"/input/UseRight", b",i", 1)
+    UP = struct.pack(">16s4si", b"/input/UseRight", b",i", 0)
+
+    def __init__(self, cfg):
+        port = cfg.get("osc_port", 9000)
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("action.osc_port 应为 1 到 65535 之间的整数")
+        self.address = ("127.0.0.1", port)
+        self.count = max(1, int(cfg.get("count", 1)))
+        self.gap = max(0.0, float(cfg.get("interval_ms", 60)) / 1000.0)
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+
+    def do(self, count=None):
+        n = self.count if count is None else max(1, int(count))
+        with self._lock, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            for i in range(n):
+                if self._closed.is_set():
+                    return False
+                try:
+                    sock.sendto(self.DOWN, self.address)
+                    # 跨过多个渲染帧，避免同一帧内按下和松开被合并。
+                    self._closed.wait(0.15)
+                finally:
+                    sock.sendto(self.UP, self.address)
+                if i + 1 < n:
+                    self._closed.wait(self.gap)
+        return not self._closed.is_set()
+
+    def close(self):
+        self._closed.set()
+        with self._lock:  # 退出前让正在执行的定时器完成松开
+            pass
+
+
 class Clicker:
     """按键/位置点击"""
 
@@ -523,7 +572,9 @@ class Clicker:
         self.button = str(self.cfg.get("button", "left")).lower()
         self.count = max(1, int(self.cfg.get("count", 1)))
         self.gap = float(self.cfg.get("interval_ms", 60)) / 1000.0
-        self.mode = str(self.cfg.get("mode", "current")).lower()
+        self.mode = action_mode(self.cfg)
+        if self.mode == "osc":
+            raise ValueError("OSC 模式不能使用鼠标点击")
         self.x = int(self.cfg.get("x", 0))
         self.y = int(self.cfg.get("y", 0))
         self.focus = str(self.cfg.get("focus_window", "") or "")

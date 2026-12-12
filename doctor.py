@@ -125,11 +125,13 @@ def main(argv=None):
     parser.add_argument("--test", action="store_true", help="跳过鼠标点击")
     args = parser.parse_args(argv)
     try:
-        src = capture.make_source(capture.load_config().get("capture", {}), args)
+        cfg = capture.load_config()
+        use_osc = atlib.action_mode(cfg.get("action", {})) == "osc"
+        src = capture.make_source(cfg.get("capture", {}), args)
     except (OSError, ValueError) as e:
         say(f"[错误] 无法选择音源: {e}")
         return 1
-    return diagnose(src, args.test)
+    return diagnose(src, args.test or use_osc)
 
 
 def diagnose(src, test=False):
@@ -153,7 +155,7 @@ def diagnose(src, test=False):
         return 1
 
     if test:
-        say("\n[3/3] 测试模式已跳过鼠标点击。")
+        say("\n[3/3] 已跳过鼠标点击。")
         return 0
 
     # ---------- 3. 点击通道 ----------

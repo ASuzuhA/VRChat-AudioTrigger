@@ -7,6 +7,8 @@ audiotrigger.py —— 听到固定音频就点一下鼠标
   python audiotrigger.py                      # 按 config.json 正常工作
   python audiotrigger.py --test               # 只打印命中，不点击（校准阈值用）
   python audiotrigger.py --test --process VRChat.exe  # 只听游戏进程
+  python audiotrigger.py --osc-once           # 等 3 秒，仅发送一次 OSC 右手使用
+  python audiotrigger.py --process VRChat.exe --osc   # 只听游戏，用 OSC 操作鱼竿
   python audiotrigger.py --list-windows       # 查看窗口标题和 PID
   python audiotrigger.py --list-devices       # 列出所有音频设备
   python audiotrigger.py --device 远程音频    # 临时指定设备（名字包含即可）
@@ -64,6 +66,8 @@ def main(argv=None):
     add_source_arguments(ap)
     ap.add_argument("--threshold", type=float, default=None)
     ap.add_argument("--test", action="store_true", help="只显示命中，不点击")
+    ap.add_argument("--osc", action="store_true", help="用本机 VRChat OSC 操作鱼竿，不操作鼠标")
+    ap.add_argument("--osc-once", action="store_true", help="3 秒后发一次 OSC 使用动作并退出，不监听或补抛")
     ap.add_argument("--once", action="store_true", help="命中一次后退出")
     ap.add_argument("--list-devices", action="store_true")
     ap.add_argument("--list-windows", action="store_true", help="列出可见窗口的标题和 PID")
@@ -78,6 +82,8 @@ def main(argv=None):
     ap.add_argument("--recast-count", type=int, default=None,
                     help="补点抛竿几次（覆盖 config.json）")
     args = ap.parse_args(argv)
+    if args.osc_once and (args.test or args.doctor or args.simulate_hit):
+        ap.error("--osc-once 是独立动作，不能与 --test、--doctor 或 --simulate-hit 合用")
 
     if args.list_windows:
         print("     PID  窗口标题")
@@ -105,23 +111,42 @@ def main(argv=None):
             print(("OK   " if os.path.isfile(p) else "缺失 ") + p)
         return 0
 
+    act_cfg = cfg.get("action", {})
+    try:
+        use_osc = args.osc or args.osc_once or atlib.action_mode(act_cfg) == "osc"
+        osc = atlib.OscUseRight(act_cfg) if use_osc else None
+        if args.osc_once:
+            if not atlib.find_pids_by_name("VRChat.exe"):
+                print("[错误] 未找到 VRChat.exe，请先启动游戏并启用 OSC。")
+                return 2
+            print("[OSC] 3 秒后使用一次右手物品。请关闭游戏菜单，可按 Alt+Tab 切换窗口。", flush=True)
+            time.sleep(3)
+            osc.do(count=1)
+            print(f"[OSC] 已向 127.0.0.1:{osc.address[1]} 发送按下和松开。请在游戏中确认鱼竿动作。")
+            return 0
+    except (OSError, ValueError) as e:
+        print(f"[错误] 无法执行动作: {e}")
+        return 2
+
     try:
         src = make_source(cfg.get("capture", {}), args)
         if args.doctor:
             import doctor
-            return doctor.diagnose(src, test=args.test)
+            return doctor.diagnose(src, test=args.test or use_osc)
         src.open()
     except (OSError, ValueError, RuntimeError, ImportError) as e:
         print(f"[错误] 无法采集音频: {e}")
         return 2
     try:
         print(f"[采集] {src.name} | {src.rate} Hz | {src.channels} ch | 块 {src.block_ms} ms")
-        return listen(src, cfg, args)
+        return listen(src, cfg, args, osc)
     finally:
+        if osc is not None:
+            osc.close()
         src.close()
 
 
-def listen(src, cfg, args):
+def listen(src, cfg, args, osc=None):
     process_mode = isinstance(src, ProcessLoopbackSource)
     det_cfg = cfg.get("detect", {})
     act_cfg = cfg.get("action", {})
@@ -142,7 +167,7 @@ def listen(src, cfg, args):
         return 2
 
     stream = StreamingMel(fe)
-    clicker = None if args.test else Clicker(act_cfg)
+    clicker = None if args.test else (osc or Clicker(act_cfg))
     stopped = threading.Event()
 
     # 命中后补点（收杆 -> 再抛竿），独立线程定时，不依赖音频流
@@ -194,13 +219,14 @@ def listen(src, cfg, args):
     if args.reaction is not None:    # 命令行覆盖反应时间
         rx_min = rx_max = max(0.0, float(args.reaction) / 1000.0)
 
-    def press():
-        """点一下。默认同步、零延迟（和旧版一致），按住时长可选"""
+    def press(count=None):
+        if osc is not None:
+            return osc.do(count=count)
         if hum_on and hold_max > 0:
             # 三角分布：多数落在中间，偶尔偏长，比均匀分布更像手
             mid = hold_min + (hold_max - hold_min) * 0.4
-            return clicker.do(hold_ms=random.triangular(hold_min, hold_max, mid))
-        return clicker.do()
+            return clicker.do(count=count, hold_ms=random.triangular(hold_min, hold_max, mid))
+        return clicker.do(count=count)
 
     def schedule_recast():
         delay = recast_delay
@@ -222,8 +248,10 @@ def listen(src, cfg, args):
             if stopped.is_set():
                 return
             try:
-                press()
-                print(f"\r[{time.strftime('%H:%M:%S')}] 补点 {recast_count} 次（抛竿，{delay:.2f}s）" + " " * 10,
+                if not press(count=recast_count):
+                    return
+                label = "已发送 OSC" if osc else "补点"
+                print(f"\r[{time.strftime('%H:%M:%S')}] {label} {recast_count} 次（抛竿，{delay:.2f}s）" + " " * 10,
                       flush=True)
             except Exception as e:  # noqa: BLE001
                 print(f"\r[错误] 补点失败: {e}" + " " * 20, flush=True)
@@ -240,9 +268,12 @@ def listen(src, cfg, args):
                 return
             try:
                 ok = press()
-                mark = "SendInput 成功" if ok else "SendInput 失败!"
+                if not ok:
+                    print("\r[停止] 动作未完成，跳过补抛。", flush=True)
+                    return
+                mark = "已发送 OSC /input/UseRight" if osc else "已点击，SendInput 成功"
                 extra = f"，反应 {delay * 1000:.0f} ms" if delay > 0 else ""
-                print(f"\r[{time.strftime('%H:%M:%S')}] 已点击（收杆{extra}，{mark}）" + " " * 6, flush=True)
+                print(f"\r[{time.strftime('%H:%M:%S')}] {mark}（收杆{extra}）" + " " * 6, flush=True)
                 if recast_on:
                     schedule_recast()
                     print(f"\r            -> 稍后补点抛竿" + " " * 30, flush=True)
@@ -251,13 +282,16 @@ def listen(src, cfg, args):
 
         if delay <= 0:
             fire()
+        elif args.once and not recast_on:
+            time.sleep(delay)
+            fire()
         else:
             t = threading.Timer(delay, fire)
             t.daemon = True
             t.start()
 
     # 权限检查：目标进程若以管理员运行，普通权限的点击会被系统静默丢弃
-    if clicker is not None:
+    if clicker is not None and osc is None:
         try:
             targets = atlib.find_pids_by_name("VRChat")
             if targets:
@@ -273,7 +307,8 @@ def listen(src, cfg, args):
         except Exception:  # noqa: BLE001
             pass
 
-    print(f"[模式] {'仅测试（不点击）' if args.test else '命中即点击'} | Ctrl+C 退出")
+    mode = "仅测试（不点击）" if args.test else ("OSC 后台操作" if osc else "命中即点击")
+    print(f"[模式] {mode} | Ctrl+C 退出")
     if recast_on:
         print(f"[动作] 命中后 {recast_delay:.2f}s 自动补点 {recast_count} 次（抛竿）")
     if hum_on:
@@ -282,7 +317,10 @@ def listen(src, cfg, args):
         print(f"[拟人] 补点额外 +0~{recast_jitter*1000:.0f} ms，走神 {rare_chance*100:.0f}% / 长走神 {deep_chance*100:.1f}%")
     if args.test:
         print(">>> 仅测试，不会点击。正式监听时保留相同的音源参数，去掉 --test。")
-    elif str(act_cfg.get("mode", "current")).lower() != "current":
+    elif osc:
+        print(f"[OSC] 127.0.0.1:{osc.address[1]} /input/UseRight，不移动鼠标、不切换窗口。")
+        print(">>> 先在 VRChat 中开启 OSC。桌面模式需实测，发送成功不代表游戏已响应。")
+    elif clicker.mode != "current":
         print(">>> 提醒：当前是 fixed 模式，会先移动光标再点。")
         print("    VRChat 是锁定鼠标视角的游戏，移动光标会把镜头转走，建议改回 current。")
     print("-" * 62, flush=True)
