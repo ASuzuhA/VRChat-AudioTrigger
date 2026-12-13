@@ -4,23 +4,23 @@
 atlib.py —— 声音触发器的核心库
 
 功能：
-  1. WASAPI Loopback 采集（抓“电脑正在播放的声音”，不需要麦克风）
+  1. WASAPI 设备回环和窗口枚举（进程回环见 capture.py）
   2. 对数梅尔频谱 + 余弦相似度的音频模板匹配（对音量大小不敏感）
-  3. SendInput 虚拟鼠标点击 / 后台窗口消息点击
+  3. SendInput 虚拟鼠标点击 / VRChat 本机 OSC 输入
 
-只依赖 numpy 和 pyaudiowpatch。
 """
 from __future__ import annotations
 
 import ctypes
 import math
 import os
+import socket
+import struct
 import sys
+import threading
 import time
 import wave
 from ctypes import wintypes
-
-import numpy as np
 
 if getattr(sys, "frozen", False):          # 打包成 exe 后
     HERE = os.path.dirname(os.path.abspath(sys.executable))
@@ -29,6 +29,9 @@ else:
 _LIB = os.path.join(HERE, "lib")
 if os.path.isdir(_LIB) and _LIB not in sys.path:
     sys.path.insert(0, _LIB)
+
+import numpy as np
+from i18n import tr
 
 
 # ----------------------------------------------------------------------------
@@ -54,7 +57,8 @@ def read_wav(path: str):
     elif sw == 4:
         x = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
     else:
-        raise ValueError(f"不支持的 wav 位深: {sw * 8} bit")
+        raise ValueError(tr(f"不支持的 WAV 位深: {sw * 8} bit",
+                            f"Unsupported WAV bit depth: {sw * 8} bits"))
 
     if nch > 1:
         x = x.reshape(-1, nch).mean(axis=1)
@@ -294,7 +298,8 @@ class LoopbackSource:
         if self.device in (None, "", "auto"):
             d = p.get_default_wasapi_loopback()
             if d is None:
-                raise RuntimeError("找不到默认回环设备，请用 --list-devices 看看")
+                raise RuntimeError(tr("找不到默认回环设备，请用 --list-devices 查看设备",
+                                      "No default loopback device found. Run --list-devices to see available devices."))
             return d
         s = str(self.device)
         if s.isdigit():
@@ -306,7 +311,8 @@ class LoopbackSource:
             if low in str(d["name"]).lower():
                 cands.append(d)
         if not cands:
-            raise RuntimeError(f"没有名字包含 {self.device!r} 的音频设备")
+            raise RuntimeError(tr(f"没有名字包含 {self.device!r} 的音频设备",
+                                  f"No audio device name contains {self.device!r}."))
         # 优先回环设备、能输入的
         cands.sort(key=lambda d: (not d.get("isLoopbackDevice"), -d["maxInputChannels"]))
         return cands[0]
@@ -319,7 +325,8 @@ class LoopbackSource:
         self.rate = int(d["defaultSampleRate"])
         ch = int(d["maxInputChannels"])
         if ch <= 0:
-            raise RuntimeError(f"设备 {d['name']} 没有输入通道，不是回环设备")
+            raise RuntimeError(tr(f"设备 {d['name']} 没有输入通道，请选择回环设备",
+                                  f"{d['name']} has no input channels. Choose a loopback device."))
         self.channels = min(ch, 2)
         self.block = max(256, int(self.rate * self.block_ms / 1000.0))
         self.stream = self.pa.open(
@@ -434,8 +441,12 @@ def set_cursor(x: int, y: int):
     user32.SetCursorPos(int(x), int(y))
 
 
-def find_window(title_substr: str):
-    """按标题包含匹配，返回 hwnd（只找可见窗口）"""
+user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+
+def list_windows():
+    """列出有标题的可见顶层窗口，返回 (hwnd, pid, title) 列表。"""
     found = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -447,13 +458,21 @@ def find_window(title_substr: str):
             return True
         buf = ctypes.create_unicode_buffer(n + 1)
         user32.GetWindowTextW(hwnd, buf, n + 1)
-        if title_substr.lower() in buf.value.lower():
-            found.append((hwnd, buf.value))
-            return False
+        pid = wintypes.DWORD()
+        if buf.value and user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) and pid.value:
+            found.append((hwnd, pid.value, buf.value))
         return True
 
     user32.EnumWindows(_cb, 0)
-    return found[0] if found else (None, None)
+    return found
+
+
+def find_window(title_substr: str):
+    """点击前按标题子串找到第一个可见窗口。"""
+    for hwnd, _, title in list_windows():
+        if title_substr.lower() in title.lower():
+            return hwnd, title
+    return None, None
 
 
 def foreground_window(title_substr: str) -> bool:
@@ -500,6 +519,54 @@ def send_click_at(x: int, y: int, down_flag: int, up_flag: int) -> bool:
     return user32.SendInput(3, arr, ctypes.sizeof(INPUT)) == 3
 
 
+def action_mode(cfg):
+    mode = str(cfg.get("mode", "current")).strip().lower()
+    if mode not in ("current", "fixed", "pos", "point", "osc"):
+        raise ValueError(tr(f"未知的 action.mode {mode!r}，可选 current、fixed 或 osc",
+                            f"Unknown action.mode {mode!r}. Choose current, fixed or osc."))
+    return mode
+
+
+class OscUseRight:
+    """VRChat 右手使用动作。仅发往本机，没有鼠标或切换焦点的后备路径。"""
+
+    # OSC 地址和类型标签都是以 NUL 结尾的 4 字节对齐字符串，参数是大端 int32。
+    DOWN = struct.pack(">16s4si", b"/input/UseRight", b",i", 1)
+    UP = struct.pack(">16s4si", b"/input/UseRight", b",i", 0)
+
+    def __init__(self, cfg):
+        port = cfg.get("osc_port", 9000)
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError(tr("action.osc_port 应为 1 到 65535 之间的整数",
+                                "action.osc_port must be an integer from 1 to 65535."))
+        self.address = ("127.0.0.1", port)
+        self.count = max(1, int(cfg.get("count", 1)))
+        self.gap = max(0.0, float(cfg.get("interval_ms", 60)) / 1000.0)
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+
+    def do(self, count=None):
+        n = self.count if count is None else max(1, int(count))
+        with self._lock, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            for i in range(n):
+                if self._closed.is_set():
+                    return False
+                try:
+                    sock.sendto(self.DOWN, self.address)
+                    # 跨过多个渲染帧，避免同一帧内按下和松开被合并。
+                    self._closed.wait(0.15)
+                finally:
+                    sock.sendto(self.UP, self.address)
+                if i + 1 < n:
+                    self._closed.wait(self.gap)
+        return not self._closed.is_set()
+
+    def close(self):
+        self._closed.set()
+        with self._lock:  # 退出前让正在执行的定时器完成松开
+            pass
+
+
 class Clicker:
     """按键/位置点击"""
 
@@ -512,7 +579,9 @@ class Clicker:
         self.button = str(self.cfg.get("button", "left")).lower()
         self.count = max(1, int(self.cfg.get("count", 1)))
         self.gap = float(self.cfg.get("interval_ms", 60)) / 1000.0
-        self.mode = str(self.cfg.get("mode", "current")).lower()
+        self.mode = action_mode(self.cfg)
+        if self.mode == "osc":
+            raise ValueError(tr("OSC 模式不能使用鼠标点击", "Mouse clicks are disabled in OSC mode."))
         self.x = int(self.cfg.get("x", 0))
         self.y = int(self.cfg.get("y", 0))
         self.focus = str(self.cfg.get("focus_window", "") or "")

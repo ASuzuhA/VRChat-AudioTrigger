@@ -21,7 +21,9 @@
     "recast": {
       "enabled": true,
       "delay_ms": 2000,
-      "count": 1
+      "count": 1,
+      "retry_on_timeout": true,
+      "retry_timeout_ms": 60000
     }
   },
   "humanize": {

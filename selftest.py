@@ -13,11 +13,11 @@ from __future__ import annotations
 import os
 import sys
 
-import numpy as np
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import atlib
+import numpy as np
+from i18n import configure_console, tr
 
 SR = 48000
 
@@ -67,7 +67,9 @@ def run_case(tpl, stream, name, expect_hit=True, threshold=0.78):
     got = len(hits) > 0
     flag = "PASS" if got == expect_hit else "FAIL"
     best = max([h["score"] for h in hits], default=0.0)
-    print(f"[{flag}] {name:<34} 命中={got!s:<5} 次数={len(hits)} 最高分={best:.3f} 期望={expect_hit}")
+    print(f"[{flag}] {name:<34}", tr(
+        f"命中={got!s:<5} 次数={len(hits)} 最高分={best:.3f} 期望={expect_hit}",
+        f"Matched={got!s:<5} Hits={len(hits)} Best score={best:.3f} Expected={expect_hit}"))
     return got == expect_hit
 
 
@@ -84,28 +86,30 @@ def main():
                                     np.zeros(int(SR * 1.5), np.float32)])
 
     # 1. 干净的原声
-    ok &= run_case(tpl_path, pad(tpl), "干净原声")
+    ok &= run_case(tpl_path, pad(tpl), tr("干净原声", "Original sound"))
 
     # 2. 音量降到 15%
-    ok &= run_case(tpl_path, pad(tpl * 0.15), "原声 x0.15")
+    ok &= run_case(tpl_path, pad(tpl * 0.15), tr("原声 x0.15", "Original sound at 15% volume"))
 
     # 3. 混在别的音乐里 + 噪声
     mixed = pad(tpl) + 0.35 * np.resize(other, len(pad(tpl)))
     mixed += rng.normal(0, 0.01, len(mixed)).astype(np.float32)
-    ok &= run_case(tpl_path, mixed, "混入别的音乐+噪声")
+    ok &= run_case(tpl_path, mixed, tr("混入别的音乐+噪声", "Mixed with music and noise"))
 
     # 4. 只有无关声音，不应误报
     ok &= run_case(tpl_path, pad(other) + 0.2 * rng.normal(0, 0.05, len(pad(other))).astype(np.float32),
-                   "只有无关声音（不该报）", expect_hit=False)
+                   tr("只有无关声音（不该报）", "Unrelated sounds only"), expect_hit=False)
 
     # 5. 只有噪声，不应误报
     ok &= run_case(tpl_path, rng.normal(0, 0.05, SR * 3).astype(np.float32),
-                   "只有白噪声（不该报）", expect_hit=False)
+                   tr("只有白噪声（不该报）", "White noise only"), expect_hit=False)
 
     os.remove(tpl_path)
-    print("\n结论:", "全部通过 ✅" if ok else "有失败 ❌")
+    print(tr("\n结论:", "\nResult:"),
+          tr("全部通过 ✅", "All tests passed.") if ok else tr("有失败 ❌", "Some tests failed."))
     return 0 if ok else 1
 
 
 if __name__ == "__main__":
+    configure_console()
     sys.exit(main())

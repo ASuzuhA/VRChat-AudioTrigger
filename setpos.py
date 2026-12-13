@@ -10,10 +10,14 @@ import time
 
 sys.path.insert(0, __file__.rsplit("\\", 1)[0])
 import atlib
+from i18n import configure_console, tr
 
+configure_console()
 for i in range(3, 0, -1):
-    print(f"{i} 秒后读取鼠标位置（别动）...", flush=True)
+    print(tr(f"{i} 秒后读取鼠标位置（别动）...",
+             f"Keep the mouse still. Reading pointer position in {i}s..."), flush=True)
     time.sleep(1)
 x, y = atlib.get_cursor()
-print(f"\n当前鼠标坐标: x={x}, y={y}")
-print('填进 config.json 的 action: {"mode": "fixed", "x": %d, "y": %d}' % (x, y))
+print(f"\n{tr('当前鼠标坐标', 'Pointer position')}: x={x}, y={y}")
+print(tr("填进 config.json 的 action:", "Use these values for action in config.json:"),
+      '{"mode": "fixed", "x": %d, "y": %d}' % (x, y))

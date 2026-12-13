@@ -17,6 +17,7 @@ build/
 
 # 运行时生成
 诊断日志.txt
+diagnostics.txt
 *.log
 _*.txt
 _sim.json

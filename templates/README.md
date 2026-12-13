@@ -1,5 +1,7 @@
 # 模板音频
 
+**简体中文** · [English](README.en.md) · [返回主说明](../README.md)
+
 这里已经内置了目标音效：**`diaoyu.wav`**（48 kHz 单声道，0.306 秒），
 `config.json` 默认就指向它，开箱即用。
 
