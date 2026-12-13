@@ -1,14 +1,17 @@
 """使用随机的本地 UDP 端口测试 OSC，不向游戏或桌面发送输入。"""
 import contextlib
 import io
+import os
 import socket
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import atlib
 import audiotrigger
 import doctor
+import numpy as np
 
 
 class OscTests(unittest.TestCase):
@@ -105,6 +108,122 @@ class OscTests(unittest.TestCase):
         self.cfg["action"]["mode"] = "ocs"
         with patch.object(audiotrigger, "make_source", side_effect=AssertionError("模式非法")):
             self.assertNotEqual(audiotrigger.main([]), 0)
+
+
+class RecastRetryTests(unittest.TestCase):
+    """Run the listener with a manual clock and a queue of delayed actions."""
+
+    def setUp(self):
+        self.clock = 100.0
+        self.timers = []
+        self.sent = []
+        self.recast = {"enabled": True, "count": 2, "retry_on_timeout": True,
+                       "retry_timeout_ms": 60000}
+        self.cfg = {"action": {"mode": "osc", "recast": self.recast},
+                    "detect": {"refractory_ms": 2500},
+                    "humanize": {"enabled": False},
+                    "templates": ["templates/diaoyu.wav"]}
+        self.src = audiotrigger.ProcessLoopbackSource(321, 20)
+        self.output = io.StringIO()
+        self.silence = np.zeros(4800, dtype=np.float32)
+
+    def press(self, count=None, **kwargs):
+        self.sent.append((self.clock, count))
+        return True
+
+    def run_listener(self, steps, *flags, status=0):
+        def schedule(delay, callback):
+            return SimpleNamespace(start=lambda: self.timers.append(callback))
+
+        def read():
+            try:
+                self.clock, event = next(steps)
+            except StopIteration:
+                raise EOFError() from None
+            if event == "cast":
+                self.timers.pop(0)()
+            elif event == "bite":
+                return atlib.read_wav(os.path.join(atlib.HERE, "templates", "diaoyu.wav"))[0]
+            return self.silence
+
+        steps = iter(steps)
+        with patch.object(audiotrigger, "load_config", return_value=self.cfg), \
+             patch.object(audiotrigger, "make_source", return_value=self.src), \
+             patch.object(self.src, "open"), patch.object(self.src, "read", read), \
+             patch.object(audiotrigger.time, "monotonic", lambda: self.clock), \
+             patch.object(audiotrigger.threading, "Timer", schedule), \
+             patch.object(atlib.OscUseRight, "do", self.press), \
+             patch.object(atlib.Clicker, "do", self.press), \
+             patch.object(atlib, "find_pids_by_name", return_value=[]), \
+             contextlib.redirect_stdout(self.output):
+            self.assertEqual(audiotrigger.main(list(flags)), status, self.output.getvalue())
+
+    def test_timeout_starts_after_cast_and_retries_exactly_once(self):
+        del self.recast["retry_timeout_ms"]  # 使用默认的 60 秒
+        self.run_listener([(104, "cast"), (163.99, None), (164, None), (300, None)], "--simulate-hit")
+        self.assertEqual(self.sent, [(100, None), (104, 2), (164, 1)])
+
+    def test_bite_at_deadline_cancels_retry_and_next_cast_arms_new_timeout(self):
+        self.recast["retry_timeout_ms"] = 15000
+        self.run_listener([(102, "cast"), (117, "bite"), (119, "cast"), (133, None),
+                           (134, None), (160, None)], "--simulate-hit")
+        self.assertEqual(self.sent, [(100, None), (102, 2), (117, None), (119, 2), (134, 1)])
+
+    def test_no_retry_before_first_automatic_cast(self):
+        self.run_listener([(180, None), (300, None)])
+        self.assertEqual(self.sent, [])
+
+    def test_late_cast_from_previous_bite_cannot_arm_retry(self):
+        self.run_listener([(101, None), (102, "bite"), (103, "cast"), (104, "cast"),
+                           (163, None), (164, None)], "--simulate-hit")
+        self.assertEqual(self.sent, [(100, None), (102, None), (104, 2), (164, 1)])
+
+    def test_exit_before_cast_prevents_delayed_input(self):
+        self.run_listener([], "--simulate-hit")
+        self.clock = 200
+        self.timers.pop(0)()
+        self.assertEqual(self.sent, [(100, None)])
+        self.assertEqual(self.timers, [])
+
+    def test_exit_while_waiting_leaves_no_background_retry(self):
+        self.run_listener([(102, "cast"), (108, None)], "--simulate-hit")
+        self.assertEqual(self.sent, [(100, None), (102, 2)])
+        self.assertEqual(self.timers, [])
+
+    def test_old_config_and_disabled_rule_never_retry(self):
+        for value in (False, None):
+            with self.subTest(enabled=value):
+                self.sent.clear()
+                if value is None:
+                    del self.recast["retry_on_timeout"]
+                else:
+                    self.recast["retry_on_timeout"] = value
+                self.clock = 100
+                self.run_listener([(102, "cast"), (200, None)], "--simulate-hit")
+                self.assertEqual(self.sent, [(100, None), (102, 2)])
+
+    def test_mouse_mode_never_retries(self):
+        self.cfg["action"]["mode"] = "current"
+        self.run_listener([(102, "cast"), (200, None)], "--simulate-hit")
+        self.assertEqual(self.sent, [(100, None), (102, 2)])
+
+    def test_test_mode_never_retries(self):
+        self.run_listener([(110, "bite"), (200, None)], "--test", "--osc")
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.timers, [])
+
+    def test_no_retry_when_automatic_cast_is_off(self):
+        self.recast["enabled"] = False
+        self.run_listener([(200, None)], "--simulate-hit")
+        self.assertEqual(self.sent, [(100, None)])
+
+    def test_invalid_settings_do_not_trigger_actions(self):
+        for key, value in (("retry_timeout_ms", 0), ("retry_timeout_ms", -10),
+                           ("retry_timeout_ms", float("nan")), ("retry_on_timeout", "false")):
+            with self.subTest(key=key, value=value), patch.dict(self.recast, {key: value}):
+                self.run_listener([], "--simulate-hit", status=2)
+                self.assertIn(key, self.output.getvalue())
+                self.assertEqual(self.sent, [])
 
 
 if __name__ == "__main__":

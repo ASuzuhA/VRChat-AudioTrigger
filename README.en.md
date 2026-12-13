@@ -91,6 +91,10 @@ python audiotrigger.py --process VRChat.exe --osc
 
 For the same behavior on double-click, set `capture.process` to `"VRChat.exe"` and `action.mode` to `"osc"` in `config.json`. OSC uses `127.0.0.1:9000` by default. Each press lasts about 150 ms. The program never falls back to a desktop click in OSC mode. Test mode sends no input, and OSC diagnostics skip the mouse check.
 
+**Retry on timeout** applies only during live OSC monitoring with automatic recasting enabled. The timer starts when AudioTrigger finishes sending an automatic recast. A bite sound match within 60 seconds cancels the timer. Otherwise, AudioTrigger sends one extra press and release, then waits for a match without retrying again. The first manual cast, mouse mode, `--test` and `--osc-once` never start the timer.
+
+AudioTrigger receives no confirmation of the rod's position. If a fish takes longer to bite, the extra press may reel in a line that was already cast. Under `action.recast` in `config.json`, increase `retry_timeout_ms` to `90000` (90 seconds) or set `retry_on_timeout` to `false` to disable retries. Save the file and restart AudioTrigger.
+
 ## Run from source
 
 1. Install 64-bit Python 3.11 or later on Windows and select **Add python.exe to PATH**. Device loopback alone also works with Python 3.9 or 3.10.
@@ -181,6 +185,8 @@ For VRChat mouse control, leave `mode` at `"current"`. Moving the cursor in `fix
 | `enabled` | `true` | Automatically cast again after reeling in. |
 | `delay_ms` | `2000` | Base delay before recasting, in milliseconds. |
 | `count` | `1` | Number of recast actions. |
+| `retry_on_timeout` | `true` | Retry an automatic OSC cast once if no bite sound matches. Older configurations without this key keep retries disabled. |
+| `retry_timeout_ms` | `60000` | How long to wait for a bite sound after sending an automatic recast, in milliseconds. |
 
 If the cast starts too early, try raising `delay_ms` from 2000 to 2500. For a shorter wait, lower the delay. To test an exact fixed delay, also disable timing variation.
 

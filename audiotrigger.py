@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import os
+import queue
 import random
 import sys
 import threading
@@ -161,6 +162,20 @@ def main(argv=None):
         src.close()
 
 
+def _osc_retry_timeout(recast):
+    enabled = recast.get("retry_on_timeout", False)
+    if not isinstance(enabled, bool):
+        raise ValueError(tr("action.recast.retry_on_timeout 应为 true 或 false",
+                            "action.recast.retry_on_timeout must be true or false."))
+    if not enabled:
+        return None
+    ms = recast.get("retry_timeout_ms", 60000)
+    if type(ms) not in (int, float) or not 0 < ms <= sys.float_info.max:
+        raise ValueError(tr("action.recast.retry_timeout_ms 应为正数（毫秒）",
+                            "action.recast.retry_timeout_ms must be a positive number of milliseconds."))
+    return ms / 1000.0
+
+
 def listen(src, cfg, args, osc=None):
     process_mode = isinstance(src, ProcessLoopbackSource)
     det_cfg = cfg.get("detect", {})
@@ -204,6 +219,16 @@ def listen(src, cfg, args, osc=None):
     if args.recast_count is not None:
         recast_count = max(1, int(args.recast_count))
         recast_on = clicker is not None
+
+    try:
+        retry_wait = _osc_retry_timeout(recast_cfg) if osc is not None and recast_on else None
+    except ValueError as e:
+        print(tr(f"[错误] {e}", f"[Error] {e}"))
+        return 2
+    # 定时器只报告抛竿完成的轮次和时间，只有监听线程能决定是否补发。
+    completed_casts = queue.SimpleQueue()
+    retry_at = None
+    hits = 0
 
     # 拟人化：随机反应时间、随机按压时长、补点延迟抖动
     hum_cfg = cfg.get("humanize") or {}
@@ -251,7 +276,7 @@ def listen(src, cfg, args, osc=None):
             return clicker.do(count=count, hold_ms=random.triangular(hold_min, hold_max, mid))
         return clicker.do(count=count)
 
-    def schedule_recast():
+    def schedule_recast(round_id):
         delay = recast_delay
         if hum_on:
             # 节奏随机游走：连续几杆会整体偏快或偏慢，像人的状态起伏
@@ -270,11 +295,13 @@ def listen(src, cfg, args, osc=None):
                           f"[Timing] Long pause before recast: {delay:.2f}s"))
 
         def fire():
-            if stopped.is_set():
+            if stopped.is_set() or (retry_wait is not None and round_id != hits):
                 return
             try:
                 if not press(count=recast_count):
                     return
+                if retry_wait is not None:
+                    completed_casts.put((round_id, time.monotonic()))
                 label = tr("已发送 OSC", "OSC sent") if osc else tr("补点", "Mouse click")
                 action = tr(f"{label} {recast_count} 次（抛竿，{delay:.2f}s）",
                             f"Recast after {delay:.2f}s ({label} x{recast_count})")
@@ -287,6 +314,7 @@ def listen(src, cfg, args, osc=None):
 
     def click_after_reaction():
         """收到命中后点收杆；反应时间 >0 时延迟执行，默认 0 = 立刻点"""
+        round_id = hits
         delay = sample_reaction()
 
         def fire():
@@ -304,7 +332,7 @@ def listen(src, cfg, args, osc=None):
                 action = tr(f"{mark}（收杆{extra}）", f"Reel in ({mark}{extra})")
                 report(f"[{time.strftime('%H:%M:%S')}] {action}")
                 if recast_on:
-                    schedule_recast()
+                    schedule_recast(round_id)
                     report("            -> " + tr("稍后补点抛竿", "Recast scheduled"))
             except Exception as e:  # noqa: BLE001
                 report(tr(f"[错误] 收竿失败: {e}", f"[Error] Reel-in failed: {e}"))
@@ -350,6 +378,9 @@ def listen(src, cfg, args, osc=None):
     if recast_on:
         print(tr(f"[动作] 命中后 {recast_delay:.2f}s 自动补点 {recast_count} 次（抛竿）",
                  f"[Action] Recast after {recast_delay:.2f}s (x{recast_count})"))
+    if retry_wait is not None:
+        print(tr(f"[OSC] 自动抛竿后 {retry_wait:g} 秒未检测到上钩音效，补发一次抛竿动作。",
+                 f"[OSC] Retry an automatic cast once if no bite is detected within {retry_wait:g}s."))
     if hum_on:
         reaction = f"{rx_min*1000:.0f}~{rx_max*1000:.0f} ms"
         slow = f"{react_rare_chance*100:.0f}% +{react_rare_min*1000:.0f}~{react_rare_max*1000:.0f} ms"
@@ -373,7 +404,6 @@ def listen(src, cfg, args, osc=None):
                  "    This can turn the camera in VRChat. Use current mode to keep the cursor in place."))
     print("-" * 62, flush=True)
 
-    hits = 0
     last_status = 0.0
     win_best = 0.0
     last_db = -99.0
@@ -422,6 +452,7 @@ def listen(src, cfg, args, osc=None):
                     if not hit:
                         continue
                     hits += 1
+                    retry_at = None
                     report(f"[{time.strftime('%H:%M:%S')}] {tr('命中', 'Hit')} #{hits}  {hit['template']}  "
                            f"{tr('相似度', 'Similarity')} {hit['score']:.3f}  "
                            f"{tr('音量', 'Level')} {hit['db']:.1f} dB")
@@ -432,6 +463,21 @@ def listen(src, cfg, args, osc=None):
                     if cooldown_hit > 0:
                         time.sleep(cooldown_hit)
                     break
+
+            # 先处理整个音频块，超时边界上的新命中也能取消上一轮补发。
+            if retry_wait is not None:
+                while not completed_casts.empty():
+                    round_id, finished = completed_casts.get_nowait()
+                    if round_id == hits:
+                        retry_at = finished + retry_wait
+                if retry_at is not None and now >= retry_at:
+                    retry_at = None
+                    try:
+                        if osc.do(count=1):
+                            report(tr(f"[OSC] {retry_wait:g} 秒未检测到上钩音效，已补发一次抛竿动作。",
+                                      f"[OSC] No bite for {retry_wait:g}s. Sent one extra cast."))
+                    except OSError as e:
+                        report(tr(f"[错误] OSC 补发失败：{e}", f"[Error] OSC cast retry failed: {e}"))
 
             # 长时间收不到任何声音 -> 提示设备可能选错
             if last_db > -70.0:

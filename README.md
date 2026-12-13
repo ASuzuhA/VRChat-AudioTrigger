@@ -151,6 +151,10 @@ python audiotrigger.py --process VRChat.exe --osc
 
 想让双击启动也使用此组合，可给 `capture` 加上 `"process": "VRChat.exe"`，把 `action.mode` 改成 `"osc"`。OSC 模式无需为鼠标操作提升权限。只用 `--test` 做识别测试时不会发送任何输入。OSC 模式下诊断会跳过鼠标测试。
 
+**超时补发**仅在 OSC 实时监听且开启自动抛竿时生效。每次自动抛竿指令发送完毕后开始计时。60 秒内匹配到上钩音效就取消本轮计时，否则只补发一次按下和松开，不会循环重试。首次手动抛竿、鼠标模式、`--test` 和 `--osc-once` 都不会启动计时。
+
+程序收不到鱼竿状态回执，鱼咬钩慢时，补发可能把已经抛出的鱼竿收回。遇到这种情况，可在 `config.json` 的 `action.recast` 中把 `retry_timeout_ms` 调大到 `90000`（90 秒），或将 `retry_on_timeout` 改为 `false` 关闭补发。保存后重启程序生效。
+
 ### 确认它在工作
 
 启动后会出现一个黑窗口，每秒刷新一行状态：
@@ -457,6 +461,8 @@ Compress-Archive -Path "dist\AudioTrigger" -DestinationPath "VRChat-AudioTrigger
 | `enabled` | `true` | 是否启用自动补点 |
 | `delay_ms` | `2000` | **收竿后隔多少毫秒补点抛竿**。抛不出去就加 300，太拖沓就减 300 |
 | `count` | `1` | 补点几次 |
+| `retry_on_timeout` | `true` | 是否在 OSC 自动抛竿超时后补发一次。旧配置缺少此项时保持关闭 |
+| `retry_timeout_ms` | `60000` | 自动抛竿指令发送完毕后等待上钩音效的时间（毫秒） |
 
 ### `humanize` — 拟人化
 
